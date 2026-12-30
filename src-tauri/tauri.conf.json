@@ -1,0 +1,28 @@
+{
+  "productName": "Hearthstone Genius",
+  "version": "0.1.0",
+  "identifier": "app.hearthstone-genius.overlay",
+  "build": { "frontendDist": "../ui" },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [{
+      "title": "炉石对局助手 · Hearthstone Genius",
+      "width": 364, "height": 708, "minWidth": 316, "minHeight": 350,
+      "decorations": false, "transparent": true, "shadow": false,
+      "alwaysOnTop": true, "focus": false, "visible": false
+    }],
+    "security": {
+      "csp": "default-src 'self'; style-src 'self' 'unsafe-inline'; connect-src ipc: http://ipc.localhost",
+      "capabilities": [{
+        "identifier": "overlay",
+        "windows": ["main"],
+        "permissions": [
+          "core:window:allow-start-dragging",
+          "core:window:allow-minimize",
+          "core:window:allow-close"
+        ]
+      }]
+    }
+  },
+  "bundle": { "active": false, "icon": ["icons/icon.ico"] }
+}
