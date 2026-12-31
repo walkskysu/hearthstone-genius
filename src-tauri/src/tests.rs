@@ -1,123 +1,155 @@
-use super::{game::Game, logs::Tail};
+use super::{
+    game::{Event, Game, View},
+    logs::{in_use, logs_in, Tail},
+};
 use std::{fs, io::Write};
+
+const DEMO: &str = include_str!("../../fixtures/demo.power");
 
 fn packet(game: &mut Game, body: &str) {
     game.line(&format!(
-        "D 20:00:00.0000001 GameState.DebugPrintPower() -     {body}"
+        "D 20:00:00.0000001 PowerTaskList.DebugPrintPower() -     {body}"
     ));
 }
-fn replay() -> Game {
+/// Replay the demo until the first line that contains `stop`.
+fn until(stop: &str) -> Game {
     let mut game = Game::default();
-    for line in include_str!("../../fixtures/demo.power").lines() {
-        game.line(line);
-    }
+    DEMO.lines()
+        .take_while(|l| !l.contains(stop))
+        .for_each(|l| game.line(l));
     game
 }
+fn events(view: &View) -> Vec<Event> {
+    view.signals.iter().map(|s| s.event.clone()).collect()
+}
+fn hit(owner: u8, hero: bool, amount: i32, left: i32, by: Option<u8>) -> Event {
+    Event::Hit {
+        owner,
+        hero,
+        amount,
+        left: Some(left),
+        by,
+    }
+}
+
 #[test]
-fn hand_order_and_seats() {
-    let g = super::demo();
-    assert_eq!(g.me, Some(2));
+fn full_match_tells_who_hurt_whom() {
+    let g = until("no such line").view(None, 0);
+    assert_eq!((g.phase, g.me, g.winner), ("ended", Some(2), Some(2)));
+    assert_eq!(g.active, None);
     assert_eq!(
-        g.hand.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
-        ["奥术智慧", "寒冰箭", "火球术"]
+        events(&g),
+        [
+            Event::Play { by: 2 },
+            Event::Play { by: 1 },
+            Event::Attack { by: 1 },
+            // GameState logged this one too, and PREDAMAGE twice.
+            hit(2, true, 3, 27, Some(1)),
+            Event::Play { by: 2 },
+            hit(1, true, 5, 30, Some(2)),
+            hit(1, true, 1, 29, Some(2)),
+            Event::Attack { by: 2 },
+            hit(1, false, 2, 0, Some(2)),
+            hit(2, false, 3, 0, Some(2)),
+        ]
     );
-    assert_eq!(g.gains.len(), 5);
-    assert_eq!(g.gains[0].name, "冰风雪人");
-    assert_eq!(g.board[0].minions[0].name, "冰风雪人");
-    assert_eq!(g.board[0].minions[1].hp, Some(1));
-    assert_eq!(g.board[1].minions[0].hp, Some(2));
-    assert_eq!(g.board[1].hero.as_ref().unwrap().hp, Some(24));
-    let override_view = replay().view(Some(1));
-    assert_eq!(override_view.hand.len(), 1);
-    assert_eq!(override_view.hand[0].name, "未知卡牌");
+    let game = until("no such line");
+    let last = g.signals.last().unwrap().seq;
+    assert_eq!(game.view(None, last - 1).signals.len(), 1);
+    assert!(game.view(None, last).signals.is_empty());
 }
 
 #[test]
-fn snapshots_preserve_both_sides_and_separate_armor() {
-    let mut game = replay();
-    let g = game.view(None);
-    assert_eq!(g.hits.len(), 7);
-    let first = g.hits.last().unwrap();
-    assert_eq!(first.owner, 2);
-    assert_eq!(first.board[1].hero.as_ref().unwrap().hp, Some(27));
-    assert_eq!(first.board[0].minions.len(), 1);
-    assert_eq!(first.board[0].hero.as_ref().unwrap().armor, 5);
-    assert_eq!((g.hits[1].armor, g.hits[1].amount), (true, 3));
-    assert_eq!((g.hits[0].armor, g.hits[0].amount), (false, 4));
-    packet(&mut game, "TAG_CHANGE Entity=4 tag=DAMAGE value=1");
-    packet(&mut game, "TAG_CHANGE Entity=4 tag=ARMOR value=7");
-    packet(&mut game, "TAG_CHANGE Entity=4 tag=DAMAGE value=1");
-    game.line(
-        "D 00:00:00.123 PowerTaskList.DebugPrintPower() - TAG_CHANGE Entity=4 tag=DAMAGE value=10",
-    );
-    let after = game.view(None);
-    assert_eq!(after.hits.len(), 7);
-    assert_eq!(after.board[0].hero.as_ref().unwrap().hp, Some(29));
+fn turns_follow_the_hidden_opponent_name() {
+    let g = until("MAIN_READY").view(None, 0);
+    assert_eq!((g.phase, g.active), ("live", None), "mulligan is no turn");
+    let g = until("value=0 ").view(None, 0);
+    assert_eq!(g.active, None, "between turns");
+    let g = until("id=10 zone=HAND").view(None, 0);
+    assert_eq!((g.turn, g.active), (2, Some(1)));
+    let g = until("火球术").view(None, 0);
+    assert_eq!((g.turn, g.active), (3, Some(2)));
+    assert_eq!(until("火球术").view(Some(1), 0).me, Some(1));
 }
 
 #[test]
-fn hand_return_transform_and_death() {
-    let mut game = replay();
-    packet(&mut game, "TAG_CHANGE Entity=9 tag=ZONE value=HAND");
-    packet(&mut game, "TAG_CHANGE Entity=9 tag=ZONE value=HAND");
-    packet(
-        &mut game,
-        "CHANGE_ENTITY - Updating Entity=9 CardID=CS2_029",
-    );
-    packet(&mut game, "TAG_CHANGE Entity=10 tag=ZONE value=GRAVEYARD");
-    packet(&mut game, "TAG_CHANGE Entity=13 tag=ATK value=7");
-    packet(&mut game, "TAG_CHANGE Entity=13 tag=HEALTH value=8");
-    packet(&mut game, "TAG_CHANGE Entity=13 tag=DIVINE_SHIELD value=1");
-    let g = game.view(None);
-    assert_eq!(g.gains.len(), 6);
-    assert_eq!(g.gains[0].name, "淡水鳄");
-    assert_eq!(g.hand.iter().find(|c| c.id == 9).unwrap().name, "火球术");
-    assert_eq!(g.board[0].minions.len(), 1);
-    let unit = &g.board[1].minions[0];
-    assert_eq!(
-        (unit.attack, unit.hp, unit.shield),
-        (Some(7), Some(8), true)
-    );
-}
-
-#[test]
-fn end_and_next_game() {
-    let mut game = replay();
-    packet(
-        &mut game,
-        "TAG_CHANGE Entity=GameEntity tag=STATE value=COMPLETE",
-    );
-    assert_eq!(game.view(None).phase, "ended");
-    packet(&mut game, "CREATE_GAME");
-    let g = game.view(None);
-    assert_eq!(g.phase, "live");
-    assert!(g.me.is_none() && g.hand.is_empty() && g.hits.is_empty() && g.gains.is_empty());
-    assert!(g.board[0].minions.is_empty() && g.board[1].hero.is_none());
-}
-
-#[test]
-fn delayed_reveal_and_initial_damage() {
+fn seat_from_readable_hand_without_names() {
     let mut game = Game::default();
     for line in [
         "CREATE_GAME",
-        "FULL_ENTITY - Creating ID=7 CardID=",
+        "FULL_ENTITY - Creating ID=6 CardID=CS2_023",
         "tag=CONTROLLER value=1",
         "tag=ZONE value=HAND",
-        "SHOW_ENTITY - Updating Entity=[entityName=UNKNOWN ENTITY [cardType=INVALID] id=7 zone=HAND zonePos=1 cardId= player=1] CardID=FUTURE_7",
-        "tag=CARDTYPE value=MINION",
-        "TAG_CHANGE Entity=[entityName=未知新随从 id=7 zone=HAND zonePos=1 cardId=FUTURE_7 player=1] tag=ZONE value=PLAY",
-        "FULL_ENTITY - Updating 7 CardID=FUTURE_7",
-        "tag=HEALTH value=5","tag=DAMAGE value=2",
-    ]{packet(&mut game,line);}
-    let g = game.view(Some(1));
-    assert!(g.hits.is_empty());
-    assert_eq!(g.board[0].minions[0].name, "未知新随从");
-    assert_eq!(g.board[0].minions[0].hp, Some(3));
-    assert_eq!(g.gains.len(), 1);
+    ] {
+        packet(&mut game, line);
+    }
+    assert_eq!(
+        game.view(None, 0).me,
+        None,
+        "one revealed card is not enough"
+    );
+    for line in [
+        "FULL_ENTITY - Creating ID=7 CardID=CS2_024",
+        "tag=CONTROLLER value=1",
+        "tag=ZONE value=HAND",
+    ] {
+        packet(&mut game, line);
+    }
+    assert_eq!(game.view(None, 0).me, Some(1));
 }
 
 #[test]
-fn incremental_utf8_truncation_and_rotation() {
+fn healing_initial_damage_and_nested_sources() {
+    let mut game = until("火球术");
+    let seen = game.view(None, 0).signals.last().unwrap().seq;
+    for line in [
+        "TAG_CHANGE Entity=5 tag=DAMAGE value=1",
+        "TAG_CHANGE Entity=4 tag=ARMOR value=9",
+        "FULL_ENTITY - Updating 12 CardID=CS2_182",
+        "tag=CONTROLLER value=1",
+        "tag=ZONE value=PLAY",
+        "tag=DAMAGE value=2",
+    ] {
+        packet(&mut game, line);
+    }
+    assert!(game.view(None, seen).signals.is_empty());
+    for line in [
+        // Fatigue and similar: nobody to blame.
+        "BLOCK_START BlockType=TRIGGER Entity=GameEntity EffectCardId= EffectIndex=-1 Target=0 SubOption=-1",
+        "TAG_CHANGE Entity=5 tag=DAMAGE value=2",
+        // The innermost known source wins, and nested blocks are not actions.
+        "BLOCK_START BlockType=ATTACK Entity=[entityName=x id=12 zone=PLAY zonePos=1 cardId=CS2_182 player=1] EffectCardId= EffectIndex=0 Target=0 SubOption=-1",
+        "TAG_CHANGE Entity=5 tag=DAMAGE value=4",
+        "BLOCK_END",
+        "BLOCK_END",
+    ] {
+        packet(&mut game, line);
+    }
+    assert_eq!(
+        events(&game.view(None, seen)),
+        [hit(2, true, 1, 28, None), hit(2, true, 2, 26, Some(1))]
+    );
+}
+
+#[test]
+fn next_game_starts_clean_and_keeps_counting() {
+    let mut game = until("no such line");
+    let seen = game.view(None, 0).signals.last().unwrap().seq;
+    game.line("D 1 GameState.DebugPrintGame() - PlayerID=1, PlayerName=Didi#1000");
+    game.line("D 1 GameState.DebugPrintGame() - PlayerID=2, PlayerName=UNKNOWN HUMAN PLAYER");
+    packet(&mut game, "CREATE_GAME");
+    let g = game.view(None, 0);
+    assert_eq!((g.phase, g.me, g.winner), ("live", Some(1), None));
+    assert!(g.signals.is_empty());
+    packet(
+        &mut game,
+        "BLOCK_START BlockType=PLAY Entity=[entityName=x id=9 zone=HAND zonePos=1 cardId= player=1] EffectCardId=",
+    );
+    assert_eq!(game.view(None, seen).signals.len(), 1);
+}
+
+#[test]
+fn old_log_content_is_state_but_not_news() {
     let root = std::env::temp_dir().join(format!(
         "genius-test-{}-{}",
         std::process::id(),
@@ -133,43 +165,164 @@ fn incremental_utf8_truncation_and_rotation() {
     let session = root.join("Hearthstone_1");
     fs::create_dir(&session).unwrap();
     let path = session.join("Power.log");
-    let content = include_str!("../../fixtures/demo.power");
-    let split = content.find("淡水鳄").unwrap() + 1;
-    fs::write(&path, &content.as_bytes()[..split]).unwrap();
+    // Split inside a multi-byte character of the third turn's first play.
+    let split = DEMO.find("火球术").unwrap() + 1;
+    fs::write(&path, &DEMO.as_bytes()[..split]).unwrap();
     tail = Tail::default();
     assert!(tail.poll(&root, &mut game).unwrap());
-    assert_eq!(game.view(None).hand.len(), 3);
+    let g = game.view(None, 0);
+    assert_eq!((g.turn, g.active), (3, Some(2)));
+    assert!(g.signals.is_empty());
     fs::OpenOptions::new()
         .append(true)
         .open(&path)
         .unwrap()
-        .write_all(&content.as_bytes()[split..])
+        .write_all(&DEMO.as_bytes()[split..])
         .unwrap();
     assert!(tail.poll(&root, &mut game).unwrap());
-    assert_eq!(game.view(None).hits.len(), 7);
+    let g = game.view(None, 0);
+    assert_eq!((g.phase, g.signals.len()), ("ended", 6));
     assert!(!tail.poll(&root, &mut game).unwrap());
+    // Truncated and refilled in place.
     fs::write(
         &path,
-        b"D 00:00:00 GameState.DebugPrintPower() - CREATE_GAME\r\n",
+        b"D 00:00:00 PowerTaskList.DebugPrintPower() -     CREATE_GAME\r\n",
     )
     .unwrap();
     assert!(tail.poll(&root, &mut game).unwrap());
-    assert!(game.view(None).hits.is_empty());
+    assert_eq!(game.view(None, 0).phase, "live");
     let second = root.join("Hearthstone_2");
     fs::create_dir(&second).unwrap();
     let next = second.join("Power.log");
     // The new session has many older matches. Split the final CREATE_GAME
     // marker across the first two backward scan blocks.
-    let mut large = content.repeat(1100);
-    large.extend(std::iter::repeat_n('\n', 256 * 1024 - content.len() + 30));
+    let mut large = DEMO.repeat(900);
+    assert!(large.len() > 4 * 1024 * 1024);
+    let first_line = DEMO.find('\n').unwrap();
+    large.extend(std::iter::repeat_n(
+        '\n',
+        256 * 1024 - DEMO.len() + first_line - 10,
+    ));
     fs::write(&next, large).unwrap();
     std::thread::sleep(std::time::Duration::from_millis(1050));
     assert!(tail.poll(&root, &mut game).unwrap());
-    assert_eq!(game.view(None).hits.len(), 7);
+    let g = game.view(None, 0);
+    assert_eq!((g.phase, g.winner), ("ended", Some(2)));
+    assert!(g.signals.is_empty());
     assert_eq!(game.serial, 1);
     fs::remove_file(path).unwrap();
     fs::remove_file(next).unwrap();
     fs::remove_dir(session).unwrap();
     fs::remove_dir(second).unwrap();
     fs::remove_dir(root).unwrap();
+}
+
+#[test]
+fn reconnecting_keeps_the_sides_apart() {
+    let mut game = Game::default();
+    for name in ["1, PlayerName=UNKNOWN HUMAN PLAYER", "2, PlayerName=你"] {
+        game.line(&format!("D 1 GameState.DebugPrintGame() - PlayerID={name}"));
+    }
+    for body in [
+        "CREATE_GAME",
+        "GameEntity EntityID=1",
+        "tag=STEP value=MAIN_ACTION",
+        "tag=TURN value=5",
+        "Player EntityID=2 PlayerID=1 GameAccountId=[hi=1 lo=1]",
+        "tag=PLAYSTATE value=PLAYING",
+        "Player EntityID=3 PlayerID=2 GameAccountId=[hi=1 lo=2]",
+        "tag=CURRENT_PLAYER value=1",
+    ] {
+        packet(&mut game, body);
+    }
+    let g = game.view(None, 0);
+    assert_eq!((g.me, g.turn, g.active), (Some(2), 5, Some(2)));
+    packet(
+        &mut game,
+        "TAG_CHANGE Entity=Didi#1000 tag=CURRENT_PLAYER value=0",
+    );
+    packet(
+        &mut game,
+        "TAG_CHANGE Entity=UNKNOWN HUMAN PLAYER tag=CURRENT_PLAYER value=1",
+    );
+    assert_eq!(game.view(None, 0).active, Some(1));
+    packet(
+        &mut game,
+        "TAG_CHANGE Entity=Didi#1000 tag=CURRENT_PLAYER value=1",
+    );
+    assert_eq!(game.view(None, 0).active, Some(2));
+    packet(
+        &mut game,
+        "TAG_CHANGE Entity=UNKNOWN HUMAN PLAYER tag=PLAYSTATE value=LOST",
+    );
+    packet(
+        &mut game,
+        "TAG_CHANGE Entity=Didi#1000 tag=PLAYSTATE value=WON",
+    );
+    assert_eq!(game.view(None, 0).winner, Some(2));
+}
+
+#[test]
+fn finds_the_log_folder() {
+    let root = std::env::temp_dir().join(format!("genius-find-{}", std::process::id()));
+    let (old, new) = (root.join("old"), root.join("games").join("Hearthstone"));
+    let logs = new.join("Logs");
+    fs::create_dir_all(old.join("Logs").join("Hearthstone_1")).unwrap();
+    // The abandoned install still has a Power.log; the current one does not.
+    fs::write(old.join("Logs/Hearthstone_1/Power.log"), "").unwrap();
+    fs::create_dir_all(&new).unwrap();
+    fs::write(new.join("Hearthstone.exe"), "").unwrap();
+    let both = || vec![new.clone(), old.clone(), root.join("missing")];
+    assert_eq!(in_use(both()), Some(old.join("Logs")));
+    assert!(logs_in(&new).unwrap_err().contains("启动一次"));
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    let session = logs.join("Hearthstone_2");
+    fs::create_dir_all(&session).unwrap();
+    assert_eq!(in_use(both()), Some(logs.clone()));
+    assert_eq!(in_use(vec![root.join("missing")]), None);
+
+    for pick in [&root.join("games"), &new, &logs, &session] {
+        assert_eq!(logs_in(pick).as_ref(), Ok(&logs), "{pick:?}");
+    }
+    assert!(logs_in(&root).unwrap_err().contains("没有炉石日志"));
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn clicks_reach_the_game_around_the_character() {
+    let areas = [[0.2, 0.0, 0.8, 0.5], [0.4, 0.5, 0.6, 1.0]];
+    // A window on a monitor left of the primary one.
+    let over = |x, y| super::touches(&areas, (x, y), (-700.0, 100.0), (600.0, 680.0));
+    assert!(over(-400.0, 200.0) && over(-400.0, 700.0));
+    assert!(!over(-690.0, 200.0), "corner of the window");
+    assert!(!over(-520.0, 700.0), "beside the feet");
+    assert!(!over(-400.0, 90.0) && !over(200.0, 200.0), "outside");
+}
+
+/// Statistics of a real log: `HEARTHSTONE_LOGS=... cargo test real_log -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn real_log() {
+    let path = std::env::var("HEARTHSTONE_LOGS").unwrap();
+    let mut game = Game::default();
+    let (mut seen, mut last) = (0, String::new());
+    for line in String::from_utf8_lossy(&fs::read(path).unwrap()).lines() {
+        game.line(line);
+        if !line.contains("PowerTaskList") {
+            continue;
+        }
+        let g = game.view(None, seen);
+        for s in &g.signals {
+            seen = s.seq;
+            println!("{} {}", &line[2..13], serde_json::to_string(s).unwrap());
+        }
+        let state = format!(
+            "{} turn {} me {:?} active {:?} winner {:?}",
+            g.phase, g.turn, g.me, g.active, g.winner
+        );
+        if state != last {
+            println!("{} == {state}", &line[2..13]);
+            last = state;
+        }
+    }
 }

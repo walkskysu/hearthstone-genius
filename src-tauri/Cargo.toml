@@ -10,8 +10,16 @@ tauri-build = "2"
 serde = { version = "1", features = ["derive"] }
 tauri = "2"
 
+[dev-dependencies]
+serde_json = "1"
+
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging"] }
+rfd = { version = "0.18", default-features = false }
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_Registry",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
 [features]
 default = ["custom-protocol"]

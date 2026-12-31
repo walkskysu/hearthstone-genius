@@ -1,0 +1,204 @@
+// 反应导演：游戏事件和表演之间的那一层。
+//
+//   日志信号 → 1 归拢（同一下动作的多次伤害算一拍）
+//            → 2 评估（疼多少、爽多少；谁打的、打的是不是英雄、还剩多少血）
+//            → 3 决定（演哪个、演多重、要不要只抖一下、先疼后得意）
+//            → 4 排戏（最短停留、打断、加戏、返场、习惯化、情绪余韵）
+//            → 提示 cue，由 rig.js 去演
+//
+// 只有逻辑：不碰 DOM，不读时钟，时间（毫秒）都由调用者传入，所以能直接测试。
+
+export const TUNING = {
+  // 归拢：最后一次伤害后静默这么久就收拍；连续不断时最多等 beatMax
+  beatQuiet: 230, beatMax: 900,
+  // 决定：够 act 才换表情；够 twitch 只抖一下；两边都够 both 就先后各演一次
+  act: 0.2, twitch: 0.08, both: 0.42,
+  // 排戏
+  hold: { pain: [1300, 1500], smug: [1500, 1500] },   // 停留 = a + b × 强度
+  minShow: 700,        // 表情至少让人看清这么久才能被换掉
+  shock: 0.8,          // 这么重的事件可以立刻打断，也不受习惯化影响
+  encoreLife: 3000,    // 排队的反应过时就不演了
+  settle: 450,         // 反应结束到继续思考之间喘口气
+  habitFade: 12000, moodFade: 45000,
+  // 平时
+  thinkAfterTurn: 900, // 轮到我方，多久没出牌就开始想
+  thinkAfterPlay: 2200, // 刚出过牌，安静多久又开始想
+  finale: 9000,        // 胜负表情的时长
+}
+
+const clamp = (x, lo = 0, hi = 1) => Math.min(hi, Math.max(lo, x))
+const either = (a, b) => 1 - (1 - a) * (1 - b)
+
+/** 一次伤害有多重，0–1。side 是挨打的一方对我来说是 'me' 还是 'foe'。 */
+export function appraise(hit, me) {
+  const mine = hit.owner === me
+  const byMe = hit.by === me
+  const dead = hit.left === 0
+  let score
+  if (hit.hero) {
+    const danger = hit.left == null ? 0 : clamp((12 - hit.left) / 12)
+    score = 0.3 + hit.amount / 15 + danger * 0.35
+  } else {
+    score = (mine ? 0.08 : 0.15) + Math.min(hit.amount, 8) * 0.035 + (dead ? 0.12 : 0)
+  }
+  // 主动进攻时吃的反击没那么疼；不是我打出的伤害，也没什么好得意
+  if (mine && byMe) score *= 0.35
+  if (!mine && !byMe) score *= 0.3
+  return { feeling: mine ? 'pain' : 'smug', score: clamp(score) }
+}
+
+export class Director {
+  constructor(tuning = TUNING) {
+    this.t = tuning
+    this.game = { phase: 'waiting', turn: 0, me: null, active: null, winner: null }
+    this.accentId = 0
+    this.accent = null
+    this.showing = { pose: 'idle', level: 1 }   // 上一帧演的
+    this.reset(0)
+  }
+
+  reset(now) {
+    this.beat = null
+    this.act = null       // 正在演的反应 { pose, level, start, until }
+    this.encore = null    // 排队的反应 { pose, level, queued }
+    this.habit = { pain: 0, smug: 0 }
+    this.mood = 0         // −1 沮丧 … 1 得意，慢慢回到 0
+    this.clock = now
+    this.turnStart = now
+    this.lastPlay = -Infinity
+    this.freeSince = now
+    this.endedAt = null
+  }
+
+  /** 局面：{ phase, turn, me, active, winner } */
+  state(next, now) {
+    const old = this.game
+    this.game = next
+    if (next.phase === 'live' && (old.phase !== 'live' || next.turn < old.turn)) this.reset(now)
+    const mine = next.phase === 'live' && next.me && next.active === next.me
+    const was = old.phase === 'live' && old.me && old.active === old.me
+    if (mine && (!was || next.turn !== old.turn)) {
+      this.turnStart = now
+      this.lastPlay = -Infinity
+      if (!this.act) this.cueAccent('perk', 0.7, now)
+    }
+    if (next.phase === 'ended' && old.phase === 'live') {
+      // 最后一击并进胜负表情里，不再单独演
+      this.beat = this.act = this.encore = null
+      this.endedAt = now
+      if (next.winner && next.me) this.cueAccent(next.winner === next.me ? 'pop' : 'droop', 1, now)
+    }
+  }
+
+  /** 日志信号：play / attack / hit */
+  signal(s, now) {
+    const { phase, me } = this.game
+    if (phase !== 'live' || !me) return
+    if (s.kind !== 'hit') {
+      if (s.by === me) this.lastPlay = now
+      return
+    }
+    const { feeling, score } = appraise(s, me)
+    this.beat ??= { start: now, last: now, pain: 0, smug: 0, flinched: false }
+    this.beat[feeling] = either(this.beat[feeling], score)
+    this.beat.last = now
+    // 疼是反射：英雄挨打先缩一下，表情等这一拍看清楚了再定
+    if (feeling === 'pain' && s.hero && score >= 0.3 && !this.beat.flinched) {
+      this.beat.flinched = true
+      this.cueAccent('flinch', score, now)
+    }
+  }
+
+  cueAccent(name, level, now) {
+    this.accent = { id: ++this.accentId, name, level: clamp(level, 0.25), at: now }
+  }
+
+  decide(beat, now) {
+    const t = this.t
+    this.mood = clamp(this.mood + (beat.smug - beat.pain) * 0.5, -1, 1)
+    const felt = pose => beat[pose] >= t.shock ? beat[pose] : beat[pose] * (1 - 0.45 * this.habit[pose])
+    const pain = felt('pain')
+    const smug = felt('smug')
+    const [first, second] = pain >= smug * 0.9 ? ['pain', 'smug'] : ['smug', 'pain']
+    const strong = Math.max(pain, smug)
+    const weak = Math.min(pain, smug)
+    if (strong < t.twitch) return
+    if (strong < t.act) {
+      if (!beat.flinched) this.cueAccent(first === 'pain' ? 'flinch' : 'perk', strong * 1.5, now)
+      return
+    }
+    this.perform(first, strong, now, beat.flinched)
+    if (weak >= t.both) this.queue(second, weak, now)
+  }
+
+  queue(pose, level, now) {
+    if (!this.encore || level >= this.encore.level) this.encore = { pose, level, queued: now }
+  }
+
+  perform(pose, level, now, flinched = false) {
+    const t = this.t
+    const cur = this.act
+    if (cur && cur.pose !== pose) {
+      const fresh = now - cur.start < t.minShow
+      const residual = cur.level * clamp((cur.until - now) / (cur.until - cur.start))
+      const shocking = level >= t.shock && level > cur.level + 0.2
+      if (!shocking && (fresh || level < residual)) return this.queue(pose, level, now)
+    }
+    const again = cur?.pose === pose
+    // 同一种反应接着来：加重、延长，不从头重演
+    if (again) level = clamp(Math.max(level, cur.level + 0.12))
+    const [a, b] = t.hold[pose]
+    const until = now + a + b * level
+    this.act = { pose, level, start: again ? cur.start : now, until: again ? Math.max(cur.until, until) : until }
+    this.habit[pose] = clamp(this.habit[pose] + 0.5)
+    const recent = this.accent && now - this.accent.at < 350
+    if (pose === 'pain' ? !flinched : !(again && recent)) this.cueAccent(pose === 'pain' ? 'flinch' : 'pop', level, now)
+  }
+
+  baseline(now) {
+    const { phase, me, active, winner } = this.game
+    const t = this.t
+    if (phase === 'ended' && this.endedAt != null && winner && me && now - this.endedAt < t.finale) {
+      return { pose: winner === me ? 'win' : 'lose', level: 1 }
+    }
+    if (phase === 'live' && me && active === me) {
+      const played = this.lastPlay >= this.turnStart
+      const from = Math.max(played ? this.lastPlay + t.thinkAfterPlay : this.turnStart + t.thinkAfterTurn, this.freeSince + t.settle)
+      if (now >= from) return { pose: 'think', level: 0.6 + 0.4 * clamp((now - from) / 15000) }
+    }
+    return { pose: 'idle', level: 1 }
+  }
+
+  /** 每帧调用。返回 { pose, level, glum, accent: { id, name, level } | null } */
+  tick(now) {
+    const t = this.t
+    const dt = Math.max(0, now - this.clock)
+    this.clock = now
+    this.mood *= Math.exp(-dt / t.moodFade)
+    for (const pose in this.habit) this.habit[pose] *= Math.exp(-dt / t.habitFade)
+
+    const b = this.beat
+    if (b && (now - b.last >= t.beatQuiet || now - b.start >= t.beatMax)) {
+      this.beat = null
+      this.decide(b, now)
+    }
+    if (this.encore && now - this.encore.queued > t.encoreLife) this.encore = null
+    if (this.act && this.encore && now - this.act.start >= t.minShow * 1.6) {
+      // 有返场在等，前一个就不用演满
+      this.act.until = Math.min(this.act.until, now)
+    }
+    if (this.act && now >= this.act.until) {
+      this.act = null
+      this.freeSince = now
+      if (this.encore) {
+        const { pose, level } = this.encore
+        this.encore = null
+        this.perform(pose, level, now)
+      }
+    }
+    // 这一拍还没看清楚时先别换表情，免得中间闪一下平常脸
+    if (this.act || !this.beat || this.game.phase !== 'live') this.showing = this.act ?? this.baseline(now)
+    const { pose, level } = this.showing
+    return { pose, level, glum: pose === 'idle' && this.mood < -0.45, accent: this.accent }
+  }
+}

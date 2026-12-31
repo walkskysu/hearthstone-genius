@@ -4,13 +4,107 @@ use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
-pub fn log_root() -> PathBuf {
-    std::env::var_os("HEARTHSTONE_LOGS")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            let base = std::env::var_os("ProgramFiles(x86)")
-                .unwrap_or_else(|| r"C:\Program Files (x86)".into());
-            PathBuf::from(base).join("Hearthstone").join("Logs")
+/// Where to read logs: the folder picked in the menu, else `HEARTHSTONE_LOGS`,
+/// else the installed game.
+pub fn locate(picked: Option<&Path>) -> Option<PathBuf> {
+    if let Some(dir) = picked.filter(|p| p.is_dir()) {
+        return Some(dir.to_owned());
+    }
+    if let Some(path) = std::env::var_os("HEARTHSTONE_LOGS") {
+        return Some(path.into());
+    }
+    let base =
+        std::env::var_os("ProgramFiles(x86)").unwrap_or_else(|| r"C:\Program Files (x86)".into());
+    let mut installs = registered();
+    installs.push(PathBuf::from(base).join("Hearthstone"));
+    in_use(installs)
+}
+
+/// The log folder that was written to last. Moving the game leaves the old
+/// folder behind, logs included. Session folders are compared, not Power.log:
+/// deck trackers rename that one when the game exits.
+pub fn in_use(installs: Vec<PathBuf>) -> Option<PathBuf> {
+    let written = |dir: &PathBuf| {
+        fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| entry.ok()?.metadata().ok()?.modified().ok())
+            .max()
+    };
+    installs
+        .into_iter()
+        .map(|install| install.join("Logs"))
+        .filter(|logs| logs.is_dir())
+        .max_by_key(written)
+}
+
+/// Install folders that Battle.net entered in the Windows list of programs.
+#[cfg(windows)]
+fn registered() -> Vec<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::{w, Win32::System::Registry::*};
+    let places = [
+        (HKEY_LOCAL_MACHINE, RRF_SUBKEY_WOW6432KEY),
+        (HKEY_LOCAL_MACHINE, RRF_SUBKEY_WOW6464KEY),
+        (HKEY_CURRENT_USER, 0),
+    ];
+    let read = |(root, view)| {
+        let mut text = [0u16; 1024];
+        let mut bytes = size_of_val(&text) as u32;
+        // SAFETY: the strings are constant and `bytes` is the size of `text`.
+        let status = unsafe {
+            RegGetValueW(
+                root,
+                w!(r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Hearthstone"),
+                w!("InstallLocation"),
+                RRF_RT_REG_SZ | view,
+                std::ptr::null_mut(),
+                text.as_mut_ptr().cast(),
+                &mut bytes,
+            )
+        };
+        let end = text.iter().position(|&c| c == 0)?;
+        (status == 0 && end > 0).then(|| std::ffi::OsString::from_wide(&text[..end]).into())
+    };
+    places.into_iter().filter_map(read).collect()
+}
+#[cfg(not(windows))]
+fn registered() -> Vec<PathBuf> {
+    Vec::new()
+}
+
+/// Find the log folder from whatever folder was picked: the game, its parent,
+/// the logs or a single session.
+pub fn logs_in(picked: &Path) -> Result<PathBuf, &'static str> {
+    let named = |p: &Path, start: &str| {
+        p.file_name()
+            .is_some_and(|n| n.to_string_lossy().starts_with(start))
+    };
+    let is_game = |p: &Path| p.join("Hearthstone.exe").is_file();
+    let is_logs = |p: &Path| {
+        p.is_dir()
+            && (p.join("Power.log").is_file()
+                || (named(p, "Logs") && p.parent().is_some_and(is_game))
+                || fs::read_dir(p)
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .any(|e| named(&e.path(), "Hearthstone_") && e.path().is_dir()))
+    };
+    // A session folder is only good until the game restarts, so use its parent.
+    if let Some(parent) = picked.parent().filter(|_| named(picked, "Hearthstone_")) {
+        if is_logs(parent) {
+            return Ok(parent.to_owned());
+        }
+    }
+    let game = picked.join("Hearthstone");
+    [picked.join("Logs"), game.join("Logs"), picked.to_owned()]
+        .into_iter()
+        .find(|p| is_logs(p))
+        .ok_or(if is_game(picked) || is_game(&game) {
+            "这里还没有日志，先启动一次炉石再选"
+        } else {
+            "这个文件夹里没有炉石日志"
         })
 }
 
@@ -80,6 +174,8 @@ fn latest_game_start(file: &mut File, len: u64) -> io::Result<u64> {
 pub struct Tail {
     pub path: Option<PathBuf>,
     pub generation: u64,
+    /// False while catching up with what was already in the log.
+    live: bool,
     offset: u64,
     created: Option<SystemTime>,
     partial: Vec<u8>,
@@ -102,7 +198,7 @@ impl Tail {
                     generation: self.generation + 1,
                     ..Default::default()
                 };
-                *game = Game::default();
+                game.reset();
                 changed = true;
             }
             self.scan = Some(Instant::now());
@@ -124,13 +220,15 @@ impl Tail {
             self.generation += 1;
             self.offset = 0;
             self.created = created;
+            self.live = false;
             self.partial.clear();
             self.suffix.clear();
-            *game = Game::default();
+            game.reset();
             file.rewind()?;
             changed = true;
         }
         if self.offset == meta.len() {
+            self.live = true;
             return Ok(changed);
         }
         if self.offset == 0 && meta.len() > BATCH {
@@ -151,6 +249,11 @@ impl Tail {
             }
             self.partial.drain(..=end);
             changed = true;
+        }
+        if !self.live {
+            // Old news: keep the resulting state, but do not react to it.
+            game.skip_signals();
+            self.live = self.offset >= meta.len();
         }
         if self.partial.len() > 1024 * 1024 {
             self.partial.clear();

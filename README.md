@@ -1,32 +1,67 @@
-# 炉石对局助手 · Hearthstone Genius
+# 迪迪 · 炉石陪玩伴侣 · Hearthstone Genius
 
-Windows 桌面悬浮窗，使用 Tauri 2、Rust 和原生 HTML/CSS/JS。面向双人对战，只读取本机炉石客户端生成的 `Power.log`。运行时无需联网，不注入游戏进程，不读取游戏内存，不操作游戏。
+穿恐龙睡衣的迪迪站在炉石画面上，陪你打牌。轮到你、还没出牌时，她托腮思考；你受伤，她跟着疼；你打伤对手，她一脸得意。界面上没有任何数据面板。
 
-<img src="docs/overlay.png" width="320" alt="模拟对局中的手牌、场面和受伤记录"> <img src="docs/snapshot.png" width="320" alt="点击受伤记录查看双方当时的场面">
+<img src="docs/companion.png" width="720" alt="迪迪的三种表情：思考、疼、得意">
+
+Windows 桌面悬浮窗，使用 Tauri 2、Rust 和原生 HTML/CSS/JS。只读取本机炉石客户端生成的 `Power.log`，运行时无需联网，不注入游戏进程，不读取游戏内存，不操作游戏。
 
 ## 快速使用
 
 1. 首次使用时，检查 `%LOCALAPPDATA%\Blizzard\Hearthstone\log.config`。如果文件不存在，复制仓库根目录的 [log.config](log.config) 到该位置。已有配置请只合并或更新其中的 `[Power]` 段，保留其他设置。
 2. 完全退出并重新启动炉石。建议使用窗口化模式，独占全屏时可能看不到悬浮窗。
-3. 运行 `src-tauri\target\release\hearthstone-genius.exe`。等待页可以预览模拟对局。助手可以先最小化，检测到新对局后会自动恢复。请保持助手进程运行。
-4. 拖动标题栏可移动，拖动边缘可调整大小。右上角的设置按钮可调整背景透明度、查看日志路径和修正我方位置。
+3. 运行 `src-tauri\target\release\hearthstone-genius.exe`。可以先最小化，检测到新对局后会自动恢复。
+4. 按住迪迪拖动，位置会记住。她身体以外的地方，点击会直接传给游戏。
+5. 右键点她：调大小、试演表情、手动指定我方、选择日志文件夹、查看连接状态（悬停可看日志路径）、最小化、退出。
 
-默认读取 `%ProgramFiles(x86)%\Hearthstone\Logs` 下最近写入的 `Power.log`，包括各个会话子目录。自定义安装位置可以在 PowerShell 中运行以下命令。
+### 日志在哪里
+
+她会自己找到炉石：查 Windows 的已安装程序列表和默认位置 `%ProgramFiles(x86)%\Hearthstone`。如果有几份（比如搬过家，旧文件夹还在），用日志最近写过的那份，再读其中最新的 `Power.log`。
+
+找错或找不到时，右键点她，在“日志”一行点“选择文件夹…”。选炉石的安装文件夹或 `Logs` 文件夹都行，选择会记住；点“自动识别”恢复。
+
+调试时也可以用环境变量指定，菜单里手动选的文件夹优先于它。
 
 ```powershell
 $env:HEARTHSTONE_LOGS = 'D:\Games\Hearthstone\Logs'
 & .\src-tauri\target\release\hearthstone-genius.exe
 ```
 
-也可将环境变量指向一个已有的日志文件。每秒检查新会话，每 200 毫秒读取一次增量，界面每 200 毫秒请求变化。实际延迟还取决于游戏写入日志的时机。日志可能包含玩家标识，分享前请脱敏。要停用本项目开启的日志，可将对应 Power 段的 `FilePrinting` 改为 `false` 并重启游戏。
+环境变量也可以指向一个已有的日志文件。Hearthstone Deck Tracker 会在游戏退出后把 `Power.log` 改名为 `Power_old.log`，这不影响对局中的使用。日志可能包含玩家标识，分享前请脱敏。要停用本项目开启的日志，可将对应 Power 段的 `FilePrinting` 改为 `false` 并重启游戏。
 
-## 如何看数据
+## 她怎么决定演什么
 
-- 英雄行显示护甲、当前生命和生命上限。随从按场上位置排列，数字分别是攻击和剩余生命，鼠标悬停可查看完整名称和生命上限。
-- **当前手牌**显示手牌及费用。**本局入手**按最近获得的顺序列出进入手牌区的牌，包括起手换出的牌、生成牌和回手牌。同一实体离开后再次入手会新增一条。
-- **受伤记录**保留最近 100 次血甲损失。点击一条即可查看该标签变化后双方英雄及随从的快照。回看时日志仍在更新，点击“返回当前场面”继续查看。护甲和生命分开记录，护甲消耗也可能来自其他效果。记录按受损方归类，不推断伤害来源。
-- 识别到同一方同时有两张可见手牌后，将其视为我方。位置有误时可手动选择玩家 1 或 2。进入下一局后清空记录并重新识别。助手不另存对局历史。
-- 只展示日志能还原的数据。卡牌基础属性来自离线索引，日志中的实时标签优先。缺失数据会显示 ID、未知卡牌或短横线。断线重连、回溯效果、缺少开局记录或客户端日志格式变化可能影响还原结果。未针对酒馆战棋、观战等模式设计。
+```text
+Power.log ─→ game.rs ─→ director.js ─→ rig.js
+             发生了什么   反应导演        骨骼动画
+             谁打了谁     演什么、多重     怎么动
+```
+
+事件不直接触发动画，中间隔着**反应导演** `ui/director.js`：
+
+| 步骤 | 做什么 |
+|---|---|
+| 归拢 | 破甲加掉血、群伤、互相攻击，约 0.2 秒内的伤害算同一拍，只演一次 |
+| 评估 | 英雄比随从重要，伤害越高、剩余血量越低反应越重。主动进攻时吃的反击打折，对手自残不算我的功劳 |
+| 决定 | 轻伤只抖一下，不换表情。双方都重创就先疼后得意 |
+| 排戏 | 表情至少停留 0.7 秒；重击可以打断；连续挨打会加重而不是重播；反复小赚会慢慢习惯；反应完喘口气再接着想 |
+| 余韵 | 一直挨打，平时也会闷闷不乐，约一分钟后恢复 |
+
+英雄挨打时先有一个立刻的缩身反射，看清这一拍后才换表情。所有手感参数都在文件开头的 `TUNING`。赢了会欢呼，输了会难过。
+
+日志里同一个动作写两遍：`GameState` 是客户端收到时写的，`PowerTaskList` 是播放动画时写的。实测伤害前者中位数早约 1 秒，最多早 8 秒以上。这里用后者，免得迪迪提前剧透。
+
+我方由开局日志判断（对手名字此时是隐藏的），断线重连后也能认出；打 AI 等情况改为看谁的手牌可见。认错时可在右键菜单里指定。未针对酒馆战棋、观战等模式设计。
+
+## 换动作、换角色
+
+`art/didi.rigby` 是 [Rigby2D](https://rigby2d.com) 工程，15 根骨骼、16 个部件、11 个动作。改好后导出，再重新构建。
+
+```powershell
+python scripts/export_rig.py art/didi.rigby ui/didi   # 需要 Pillow
+```
+
+循环动作：`idle` `glum` `think` `pain` `smug` `win` `lose`。叠加的一次性动作：`perk` `flinch` `pop` `droop`。名字要保留，导演按名字点播。
 
 ## 构建和测试
 
@@ -35,21 +70,21 @@ Windows 需要 Rust MSVC 工具链、Visual Studio C++ 构建工具和 WebView2�
 ```powershell
 cargo test --manifest-path src-tauri/Cargo.toml --locked --release
 cargo build --manifest-path src-tauri/Cargo.toml --locked --release
+node --test tests/director.test.mjs     # 导演的测试，需要 Node.js
 ```
 
-使用仓库的模拟数据检查日志读取流程。
+用真实日志检查解析结果：
 
 ```powershell
-$env:HEARTHSTONE_LOGS = (Resolve-Path .\fixtures\demo.power).Path
-& .\src-tauri\target\release\hearthstone-genius.exe
-Remove-Item Env:HEARTHSTONE_LOGS
+$env:HEARTHSTONE_LOGS = 'C:\path\to\Power.log'
+cargo test --manifest-path src-tauri/Cargo.toml real_log -- --ignored --nocapture
 ```
 
 ## 数据来源
 
 日志解析参考 [HearthSim 的 Power 日志格式](https://github.com/HearthSim/python-hslog/blob/master/hslog/tokens.py) 和 [Hearthstone Deck Tracker 的日志配置](https://github.com/HearthSim/Hearthstone-Deck-Tracker/wiki/Setting-up-the-log.config)。
 
-简体中文卡名、类型及基础数值来自 [HearthstoneJSON](https://hearthstonejson.com/docs/cards.html)，游戏数据版权归 Blizzard Entertainment 所有。本项目与暴雪无隶属关系。游戏更新后可在仓库根目录用 Node.js 刷新索引，再重新构建。
+卡牌类型和基础生命值（日志标签缺失时备用）来自 [HearthstoneJSON](https://hearthstonejson.com/docs/cards.html)，游戏数据版权归 Blizzard Entertainment 所有。本项目与暴雪无隶属关系。游戏更新后可在仓库根目录用 Node.js 刷新索引，再重新构建。
 
 ```powershell
 curl.exe -fLsS https://api.hearthstonejson.com/v1/latest/zhCN/cards.json -o cards.tmp.json

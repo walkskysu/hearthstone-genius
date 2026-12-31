@@ -1,33 +1,31 @@
+//! Turns `Power.log` into the few facts the companion reacts to: whose turn it
+//! is, who acted, and who hurt whom. It decides nothing about feelings; that is
+//! the reaction director's job (`ui/director.js`).
 use serde::Serialize;
 use std::collections::{HashMap, VecDeque};
 use std::sync::LazyLock;
 
 type Id = u32;
-type Seat = u8;
+pub type Seat = u8;
+
+const KEEP: usize = 256;
 
 struct Base {
-    name: &'static str,
     kind: &'static str,
-    attack: Option<i32>,
     health: Option<i32>,
-    cost: Option<i32>,
 }
 
+// Fallback for entities whose tags have not been logged yet.
 static CARDS: LazyLock<HashMap<&str, Base>> = LazyLock::new(|| {
     include_str!("../cards.tsv")
         .lines()
         .filter_map(|row| {
+            // id, name, type, attack, health, cost
             let mut fields = row.split('\t');
-            Some((
-                fields.next()?,
-                Base {
-                    name: fields.next()?,
-                    kind: fields.next()?,
-                    attack: fields.next().and_then(|s| s.parse().ok()),
-                    health: fields.next().and_then(|s| s.parse().ok()),
-                    cost: fields.next().and_then(|s| s.parse().ok()),
-                },
-            ))
+            let id = fields.next()?;
+            let kind = fields.nth(1)?;
+            let health = fields.nth(1).and_then(|s| s.parse().ok());
+            Some((id, Base { kind, health }))
         })
         .collect()
 });
@@ -36,32 +34,11 @@ static CARDS: LazyLock<HashMap<&str, Base>> = LazyLock::new(|| {
 struct Entity {
     owner: Seat,
     zone: String,
-    pos: u32,
     code: String,
-    name: String,
     kind: String,
-    cost: Option<i32>,
-    attack: Option<i32>,
     health: Option<i32>,
     damage: i32,
     armor: i32,
-    taunt: bool,
-    shield: bool,
-    // Index of the current visit to HAND. Re-entering counts as a new gain.
-    gain: Option<usize>,
-}
-
-#[derive(Serialize, Clone, Debug)]
-pub struct Card {
-    pub id: Id,
-    pub name: String,
-    pub attack: Option<i32>,
-    pub hp: Option<i32>,
-    pub max: Option<i32>,
-    pub armor: i32,
-    pub cost: Option<i32>,
-    pub taunt: bool,
-    pub shield: bool,
 }
 
 impl Entity {
@@ -75,66 +52,43 @@ impl Entity {
             &self.kind
         }
     }
-    fn known(&self) -> bool {
-        !self.code.is_empty() || !self.name.is_empty()
-    }
-    fn label(&self) -> String {
-        if let Some(c) = self.base() {
-            c.name.to_owned()
-        } else if !self.name.is_empty() {
-            self.name.clone()
-        } else if !self.code.is_empty() {
-            self.code.clone()
-        } else {
-            "未知卡牌".to_owned()
-        }
-    }
-    fn card(&self, id: Id) -> Card {
-        let base = self.base();
-        let max = self.health.or_else(|| base?.health);
-        Card {
-            id,
-            name: self.label(),
-            max,
-            hp: max.map(|n| n.saturating_sub(self.damage).max(0)),
-            attack: self.attack.or_else(|| base?.attack),
-            cost: self.cost.or_else(|| base?.cost),
-            armor: self.armor,
-            taunt: self.taunt,
-            shield: self.shield,
-        }
+    fn max(&self) -> Option<i32> {
+        self.health.or_else(|| self.base()?.health)
     }
 }
 
-#[derive(Serialize, Clone, Debug, Default)]
-pub struct Side {
-    pub hero: Option<Card>,
-    pub minions: Vec<Card>,
+#[derive(Serialize, Clone, Debug, PartialEq)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum Event {
+    /// A card or hero power was played.
+    Play { by: Seat },
+    /// A character attacked.
+    Attack { by: Seat },
+    /// Health or armor was lost. `by` is the side whose action caused it, if known.
+    Hit {
+        owner: Seat,
+        hero: bool,
+        amount: i32,
+        /// Health plus armor left afterwards.
+        left: Option<i32>,
+        by: Option<Seat>,
+    },
 }
 #[derive(Serialize, Clone, Debug)]
-pub struct Hit {
+pub struct Signal {
     pub seq: u64,
-    pub turn: u32,
-    pub owner: Seat,
-    pub name: String,
-    pub amount: i32,
-    pub armor: bool,
-    pub board: [Side; 2],
-}
-#[derive(Serialize, Clone, Debug)]
-pub struct Gain {
-    pub turn: u32,
-    pub name: String,
+    #[serde(flatten)]
+    pub event: Event,
 }
 #[derive(Serialize, Clone, Debug)]
 pub struct View {
     pub phase: &'static str,
     pub turn: u32,
     pub me: Option<Seat>,
-    pub board: [Side; 2],
-    pub hand: Vec<Card>,
-    pub gains: Vec<Gain>,
-    pub hits: Vec<Hit>,
+    /// The side that can act right now. Empty during the mulligan and between turns.
+    pub active: Option<Seat>,
+    pub winner: Option<Seat>,
+    pub signals: Vec<Signal>,
 }
 
 #[derive(Default)]
@@ -142,12 +96,19 @@ pub struct Game {
     pub serial: u64,
     pub ended: bool,
     turn: u32,
+    acting: bool,
     game_id: Id,
     current: Option<Id>,
+    turn_owner: Option<Seat>,
+    winner: Option<Seat>,
     entities: HashMap<Id, Entity>,
-    gains: Vec<(Seat, Gain)>,
-    hits: VecDeque<Hit>,
-    hit_seq: u64,
+    players: HashMap<Id, Seat>,
+    /// Logged by GameState just before CREATE_GAME reaches PowerTaskList, so
+    /// they outlive the reset. A hidden opponent is `None`.
+    names: [Option<String>; 2],
+    blocks: Vec<Option<Seat>>,
+    signals: VecDeque<Signal>,
+    seq: u64,
     me: Option<Seat>,
 }
 
@@ -157,39 +118,40 @@ fn field<'a>(s: &'a str, key: &str) -> Option<&'a str> {
         .map(|v| v.trim_end_matches(']'))
 }
 fn entity_id(s: &str) -> Option<Id> {
-    s.parse().ok().or_else(|| field(s, "id=")?.parse().ok())
+    s.parse().ok().or_else(|| {
+        s.starts_with('[')
+            .then(|| field(s, "id=")?.parse().ok())
+            .flatten()
+    })
+}
+fn seated(seat: Seat) -> Option<Seat> {
+    matches!(seat, 1 | 2).then_some(seat)
 }
 
 impl Game {
     pub fn active(&self) -> bool {
         self.serial > 0 && !self.ended
     }
-    fn board(&self) -> [Side; 2] {
-        let mut sides = [Side::default(), Side::default()];
-        let mut play: Vec<_> = self
-            .entities
-            .iter()
-            .filter(|(_, e)| e.zone == "PLAY" && matches!(e.owner, 1 | 2))
-            .collect();
-        play.sort_by_key(|(id, e)| (e.pos, **id));
-        for (&id, e) in play {
-            let side = &mut sides[usize::from(e.owner - 1)];
-            match e.kind() {
-                "MINION" => side.minions.push(e.card(id)),
-                "HERO" => side.hero = Some(e.card(id)),
-                _ => {}
-            }
-        }
-        sides
+    /// Start over. Sequence numbers go on so that readers never miss a signal.
+    pub fn reset(&mut self) {
+        *self = Self {
+            seq: self.seq,
+            ..Default::default()
+        };
     }
-    pub fn view(&self, override_seat: Option<Seat>) -> View {
-        let me = override_seat.or(self.me);
-        let mut hand: Vec<_> = self
-            .entities
-            .iter()
-            .filter(|(_, e)| e.zone == "HAND" && Some(e.owner) == me)
-            .collect();
-        hand.sort_by_key(|(id, e)| (e.pos, **id));
+    /// Forget history, for example what happened before the companion started.
+    pub fn skip_signals(&mut self) {
+        self.signals.clear();
+    }
+    /// Our own name is always logged; a human opponent's is hidden at first.
+    fn named_seat(&self) -> Option<Seat> {
+        match &self.names {
+            [Some(_), None] => Some(1),
+            [None, Some(_)] => Some(2),
+            _ => None,
+        }
+    }
+    pub fn view(&self, override_seat: Option<Seat>, since: u64) -> View {
         View {
             phase: if self.ended {
                 "ended"
@@ -199,17 +161,55 @@ impl Game {
                 "live"
             },
             turn: self.turn,
-            me,
-            board: self.board(),
-            hand: hand.into_iter().map(|(&id, e)| e.card(id)).collect(),
-            gains: self
-                .gains
+            me: override_seat.or_else(|| self.named_seat()).or(self.me),
+            active: self.turn_owner.filter(|_| self.acting && !self.ended),
+            winner: self.winner,
+            signals: self
+                .signals
                 .iter()
-                .rev()
-                .filter(|(p, _)| Some(*p) == me)
-                .map(|(_, g)| g.clone())
+                .filter(|s| s.seq > since)
+                .cloned()
                 .collect(),
-            hits: self.hits.iter().rev().cloned().collect(),
+        }
+    }
+    fn signal(&mut self, event: Event) {
+        self.seq += 1;
+        if self.signals.len() >= KEEP {
+            self.signals.pop_front();
+        }
+        self.signals.push_back(Signal {
+            seq: self.seq,
+            event,
+        });
+    }
+
+    fn player(&self, entity: &str) -> Option<Seat> {
+        if let Some(id) = entity_id(entity) {
+            return self.players.get(&id).copied();
+        }
+        let same = |n: &Option<String>| n.as_deref() == Some(entity);
+        if let Some(i) = self.names.iter().position(same) {
+            return Some(i as Seat + 1);
+        }
+        if entity == "GameEntity" {
+            return None;
+        }
+        // Some other name. Normally the opponent, whose name was hidden at the start.
+        // After a reconnect we are listed as just "You" in the client's language, so
+        // a new name is ours, and the opponent stays unknown.
+        let me = self.named_seat().or(self.me)?;
+        let listed = self.names[me as usize - 1].as_deref();
+        let ours = !entity.starts_with("UNKNOWN") && listed.is_some_and(|n| !n.contains('#'));
+        Some(if ours { me } else { 3 - me })
+    }
+    fn player_tag(&mut self, seat: Seat, tag: &str, val: &str) {
+        match (tag, val) {
+            ("CURRENT_PLAYER", "1") => self.turn_owner = Some(seat),
+            ("PLAYSTATE", "WON") => self.winner = Some(seat),
+            ("PLAYSTATE", "LOST") => self.winner = Some(3 - seat),
+            // A draw can follow a LOST logged for either side.
+            ("PLAYSTATE", "TIED") => self.winner = None,
+            _ => {}
         }
     }
 
@@ -221,34 +221,15 @@ impl Game {
         if change {
             *e = Entity {
                 owner: e.owner,
-                zone: e.zone.clone(),
-                pos: e.pos,
-                gain: e.gain,
+                zone: std::mem::take(&mut e.zone),
                 ..Default::default()
             };
         }
         if !code.is_empty() && code != e.code && (e.code.is_empty() || card.is_some()) {
             e.code = code.to_owned();
-            e.name.clear();
-        }
-        if !change && e.name.is_empty() {
-            if let Some((name, _)) = raw
-                .strip_prefix("[entityName=")
-                .or_else(|| raw.strip_prefix("[name="))
-                .and_then(|s| s.split_once(" id="))
-            {
-                if !name.starts_with("UNKNOWN") && name != "INVALID" {
-                    e.name = name.to_owned();
-                }
-            }
         }
         if e.owner == 0 {
             e.owner = field(raw, "player=")
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(0);
-        }
-        if e.pos == 0 {
-            e.pos = field(raw, "zonePos=")
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(0);
         }
@@ -256,40 +237,27 @@ impl Game {
             e.zone = field(raw, "zone=").unwrap_or("").to_owned();
         }
     }
-    fn track_hand(&mut self, id: Id) {
-        let e = self.entities.get_mut(&id).unwrap();
-        if e.zone != "HAND" || !matches!(e.owner, 1 | 2) {
-            e.gain = None;
+    /// Without names (for example against the AI) our side is the one whose hand
+    /// is readable. One revealed card can be the opponent's, so wait for two.
+    fn infer_seat(&mut self, id: Id) {
+        if self.me.is_some() {
             return;
         }
-        if let Some(index) = e.gain {
-            if self.gains[index].1.name == "未知卡牌" && e.known() {
-                self.gains[index].1.name = e.label();
-            }
-        } else {
-            e.gain = Some(self.gains.len());
-            self.gains.push((
-                e.owner,
-                Gain {
-                    turn: self.turn,
-                    name: e.label(),
-                },
-            ));
-        }
-        // A single revealed card can belong to the opponent. Wait for two
-        // simultaneously visible cards and lock the inferred seat for this game.
-        if self.me.is_none() && e.known() {
-            let owner = e.owner;
-            if self
-                .entities
-                .values()
-                .filter(|x| x.owner == owner && x.zone == "HAND" && x.known())
-                .take(2)
-                .count()
-                == 2
-            {
-                self.me = Some(owner);
-            }
+        let shown = |e: &Entity| e.zone == "HAND" && !e.code.is_empty();
+        let Some(owner) = self
+            .entities
+            .get(&id)
+            .filter(|e| shown(e))
+            .and_then(|e| seated(e.owner))
+        else {
+            return;
+        };
+        let cards = self
+            .entities
+            .values()
+            .filter(|e| e.owner == owner && shown(e));
+        if cards.take(2).count() == 2 {
+            self.me = Some(owner);
         }
     }
     fn tag(&mut self, id: Id, tag: &str, val: &str, delta: bool) {
@@ -298,20 +266,18 @@ impl Game {
                 "TURN" => self.turn = val.parse().unwrap_or(self.turn),
                 "STATE" if matches!(val, "COMPLETE" | "3") => self.ended = true,
                 "STEP" if val == "FINAL_GAMEOVER" => self.ended = true,
+                "STEP" => self.acting = val == "MAIN_ACTION",
                 _ => {}
             }
             return;
         }
+        if let Some(&seat) = self.players.get(&id) {
+            return self.player_tag(seat, tag, val);
+        }
         let e = self.entities.entry(id).or_default();
         let mut loss = 0;
         match tag {
-            "CONTROLLER" => {
-                let owner = val.parse().unwrap_or(0);
-                if e.owner != owner {
-                    e.gain = None;
-                }
-                e.owner = owner;
-            }
+            "CONTROLLER" => e.owner = val.parse().unwrap_or(0),
             "ZONE" => {
                 e.zone = match val {
                     "1" => "PLAY",
@@ -322,7 +288,6 @@ impl Game {
                 }
                 .to_owned()
             }
-            "ZONE_POSITION" => e.pos = val.parse().unwrap_or(0),
             "CARDTYPE" => {
                 e.kind = match val {
                     "3" => "HERO",
@@ -331,11 +296,7 @@ impl Game {
                 }
                 .to_owned()
             }
-            "COST" => e.cost = val.parse().ok(),
-            "ATK" => e.attack = val.parse().ok(),
             "HEALTH" => e.health = val.parse().ok(),
-            "TAUNT" => e.taunt = val == "1",
-            "DIVINE_SHIELD" => e.shield = val == "1",
             "DAMAGE" | "ARMOR" => {
                 let Ok(n) = val.parse::<i32>() else { return };
                 let n = n.max(0);
@@ -349,39 +310,70 @@ impl Game {
             }
             _ => {}
         }
-        if delta
-            && loss > 0
-            && e.zone == "PLAY"
-            && matches!(e.kind(), "HERO" | "MINION")
-            && matches!(e.owner, 1 | 2)
-        {
-            let (name, owner) = (e.label(), e.owner);
-            self.hit_seq += 1;
-            if self.hits.len() >= 100 {
-                self.hits.pop_front();
+        if delta && loss > 0 && e.zone == "PLAY" {
+            let hero = e.kind() == "HERO";
+            if let (true, Some(owner)) = (hero || e.kind() == "MINION", seated(e.owner)) {
+                let left = e.max().map(|n| (n - e.damage).max(0) + e.armor);
+                let by = self.blocks.iter().rev().find_map(|b| *b);
+                self.signal(Event::Hit {
+                    owner,
+                    hero,
+                    amount: loss,
+                    left,
+                    by,
+                });
             }
-            self.hits.push_back(Hit {
-                seq: self.hit_seq,
-                turn: self.turn,
-                owner,
-                name,
-                amount: loss,
-                armor: tag == "ARMOR",
-                board: self.board(),
-            });
         }
-        self.track_hand(id);
+        self.infer_seat(id);
+    }
+
+    fn block(&mut self, s: &str) {
+        let source = s
+            .split_once(" Entity=")
+            .map_or("", |(_, r)| r.split(" EffectCardId=").next().unwrap_or(r));
+        let by = match entity_id(source) {
+            Some(id) if id != self.game_id => {
+                self.reference(id, source, None, false);
+                seated(self.entities[&id].owner)
+            }
+            _ => None,
+        };
+        // Only blocks started by a person count as actions, not nested effects.
+        if let (true, Some(by)) = (self.blocks.is_empty(), by) {
+            match field(s, "BlockType=") {
+                Some("PLAY") => self.signal(Event::Play { by }),
+                Some("ATTACK") => self.signal(Event::Attack { by }),
+                _ => {}
+            }
+        }
+        self.blocks.push(by);
     }
 
     pub fn line(&mut self, line: &str) {
-        // PowerTaskList.DebugPrintPower duplicates GameState packets.
-        let Some((_, body)) = line.split_once("GameState.DebugPrintPower() - ") else {
+        if let Some((_, s)) = line.split_once("GameState.DebugPrintGame() - PlayerID=") {
+            if let Some((seat, name)) = s.trim_end().split_once(", PlayerName=") {
+                if let Some(slot) = seat
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|n| self.names.get_mut(n.wrapping_sub(1)))
+                {
+                    *slot = (!name.starts_with("UNKNOWN")).then(|| name.to_owned());
+                }
+            }
+            return;
+        }
+        // GameState logs the same packets when they arrive, often seconds before
+        // they are shown. PowerTaskList logs them as the client plays them out,
+        // so the companion never spoils an animation.
+        let Some((_, body)) = line.split_once("PowerTaskList.DebugPrintPower() - ") else {
             return;
         };
         let s = body.trim();
         if s == "CREATE_GAME" {
             *self = Self {
                 serial: self.serial + 1,
+                seq: self.seq,
+                names: std::mem::take(&mut self.names),
                 game_id: 1,
                 ..Default::default()
             };
@@ -399,9 +391,26 @@ impl Game {
             return;
         }
         self.current = None;
+        if s.starts_with("BLOCK_START") {
+            return self.block(s);
+        }
+        if s.starts_with("BLOCK_END") {
+            self.blocks.pop();
+            return;
+        }
         if let Some(v) = s.strip_prefix("GameEntity EntityID=") {
             if let Ok(id) = v.trim().parse() {
                 self.game_id = id;
+                self.current = Some(id);
+            }
+            return;
+        }
+        if s.starts_with("Player EntityID=") {
+            if let (Some(id), Some(seat)) = (
+                field(s, "EntityID=").and_then(|v| v.parse().ok()),
+                field(s, "PlayerID=").and_then(|v| v.parse().ok()),
+            ) {
+                self.players.insert(id, seat);
                 self.current = Some(id);
             }
             return;
@@ -419,6 +428,12 @@ impl Game {
             let Some(val) = rest.split_ascii_whitespace().next() else {
                 return;
             };
+            if matches!(tag, "CURRENT_PLAYER" | "PLAYSTATE") {
+                if let Some(seat) = self.player(entity) {
+                    self.player_tag(seat, tag, val);
+                }
+                return;
+            }
             let id = if entity == "GameEntity" {
                 self.game_id
             } else if let Some(id) = entity_id(entity) {
@@ -446,7 +461,7 @@ impl Game {
         if let Some(id) = entity_id(raw) {
             self.current = Some(id);
             self.reference(id, raw, Some(code.trim()), change);
-            self.track_hand(id);
+            self.infer_seat(id);
         }
     }
 }
