@@ -1,4 +1,4 @@
-// 骨骼播放器：演 Rigby2D 工程导出的角色（scripts/export_rig.py 生成 ui/didi/）。
+// 骨骼播放器：演 Rigby2D 工程导出的角色（scripts/export_rig.py 生成 ui/didi/、ui/kongming/）。
 //
 // 关键帧存的是相对初始姿势的变化量，所以动作可以按权重直接相加：
 //   循环动作（idle / think / pain / smug …）之间淡入淡出，
@@ -18,16 +18,18 @@ void main() { gl_FragColor = texture2D(tex, uv) * al; }`
 const smooth = x => x * x * (3 - 2 * x)
 
 export class Rig {
-  static async load(canvas, base) {
+  constructor(canvas) {
+    this.canvas = canvas
+    canvas.addEventListener('webglcontextlost', e => e.preventDefault())
+    canvas.addEventListener('webglcontextrestored', () => this.setup())
+  }
+
+  /** 换上某个角色；素材全部到齐才换，中途旧角色照常演 */
+  async load(base) {
     const data = await (await fetch(base + 'rig.json')).json()
     const image = new Image()
     image.src = base + data.atlas
     await image.decode()
-    return new Rig(canvas, data, image)
-  }
-
-  constructor(canvas, data, image) {
-    this.canvas = canvas
     this.data = data
     this.image = image
     this.time = 0
@@ -44,9 +46,17 @@ export class Rig {
     const n = data.slots.reduce((s, x) => s + x.uv.length / 2, 0)
     this.verts = new Float32Array(n * 5)
     this.pos = data.bones.map(() => [1, 0, 0, 1, 0, 0])
-    canvas.addEventListener('webglcontextlost', e => e.preventDefault())
-    canvas.addEventListener('webglcontextrestored', () => this.setup())
     this.setup()
+  }
+
+  /** 原画上的一点（像素，两脚之间是 512, 955）跟着某根骨骼，现在到了哪里 */
+  at(bone, x, y) {
+    const { bones } = this.data
+    let i = bones.findIndex(b => b.name === bone)
+    const [a, b, c, d, e, f] = this.pos[i]
+    let dx = x - 512, dy = 955 - y
+    for (; i >= 0; i = bones[i].parent) { dx -= bones[i].x; dy -= bones[i].y }
+    return [512 + a * dx + c * dy + e, 955 - (b * dx + d * dy + f)]
   }
 
   visible(pose, slot) {
@@ -55,7 +65,10 @@ export class Rig {
 
   setup() {
     const gl = this.gl = this.canvas.getContext('webgl', { alpha: true, premultipliedAlpha: true, antialias: true })
+    this.free?.()
     const program = gl.createProgram()
+    const [verts, index, texture] = [gl.createBuffer(), gl.createBuffer(), gl.createTexture()]
+    this.free = () => { gl.deleteProgram(program); gl.deleteBuffer(verts); gl.deleteBuffer(index); gl.deleteTexture(texture) }
     for (const [type, code] of [[gl.VERTEX_SHADER, VERT], [gl.FRAGMENT_SHADER, FRAG]]) {
       const s = gl.createShader(type)
       gl.shaderSource(s, code)
@@ -65,7 +78,7 @@ export class Rig {
     gl.linkProgram(program)
     gl.useProgram(program)
     this.view = gl.getUniformLocation(program, 'view')
-    gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer())
+    gl.bindBuffer(gl.ARRAY_BUFFER, verts)
     gl.bufferData(gl.ARRAY_BUFFER, this.verts.byteLength, gl.DYNAMIC_DRAW)
     let start = 0
     for (const [name, size] of [['p', 2], ['t', 2], ['a', 1]]) {
@@ -75,15 +88,15 @@ export class Rig {
       start += size
     }
     let base = 0
-    const index = []
+    const order = []
     for (const s of this.data.slots) {
-      for (const i of s.tri) index.push(i + base)
+      for (const i of s.tri) order.push(i + base)
       base += s.uv.length / 2
     }
-    this.count = index.length
-    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, gl.createBuffer())
-    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint16Array(index), gl.STATIC_DRAW)
-    gl.bindTexture(gl.TEXTURE_2D, gl.createTexture())
+    this.count = order.length
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, index)
+    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint16Array(order), gl.STATIC_DRAW)
+    gl.bindTexture(gl.TEXTURE_2D, texture)
     gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true)
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, this.image)
     // 显示尺寸约为原画三分之一，靠 mipmap 保持线条干净（图集边长是 2 的幂）

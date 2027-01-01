@@ -1,6 +1,7 @@
 // 舞台：把日志交给导演，把导演的提示交给骨骼播放器。
 import { Director } from './director.js'
 import { Rig } from './rig.js'
+import { Fx } from './fx.js'
 
 const $ = id => document.getElementById(id)
 const { invoke } = window.__TAURI__.core
@@ -11,6 +12,7 @@ const save = () => { localStorage.companion = JSON.stringify(saved) }
 // 角色本体占窗口的范围，其余地方的点击穿透给游戏
 const BODY = [[0.21, 0.04, 0.79, 0.6], [0.2, 0.6, 0.8, 0.96]]
 const now = () => performance.now()
+const who = () => saved.who === 'didi' ? 'didi' : 'kongming'
 
 const director = new Director()
 let rehearsal = null          // { director, until }：试演时临时换一位导演
@@ -32,8 +34,15 @@ function burst(el) {
   el.classList.add('burst')
 }
 
-function perform(rig) {
-  let cue, accent = 0, pose, last = now(), drawn = 0
+/** 导演说了演什么、第几档；这个角色没有分档的招式就演普通的 */
+function moveOf(cue, rig) {
+  if (cue.pose === 'idle' && cue.glum) return 'glum'
+  const tiered = cue.pose + cue.tier
+  return cue.tier && rig.data.anims[tiered] ? tiered : cue.pose
+}
+
+function perform(rig, magic) {
+  let cue, accent = 0, move, last = now(), drawn = 0
   const frame = () => {
     requestAnimationFrame(frame)
     const t = now()
@@ -41,34 +50,41 @@ function perform(rig) {
     const lead = rehearsal?.director || director
     if (rehearsal) director.tick(t)
     cue = lead.tick(t)
-    const busy = rig.shots.length || cue.pose !== pose || t - drawn > 30
+    const next = moveOf(cue, rig)
+    const busy = rig.shots.length || magic.busy || next !== move || t - drawn > 30
     if (!busy) return         // 平静时 30 帧就够，把显卡留给游戏
-    rig.play(cue.pose === 'idle' && cue.glum ? 'glum' : cue.pose, 0.55 + 0.45 * cue.level)
+    rig.play(next, 0.55 + 0.45 * cue.level)
     if (cue.accent && cue.accent !== accent) {
       accent = cue.accent
       if (t - accent.at < 500) rig.shot(accent.name, accent.level)
     }
-    if (cue.pose !== pose) {
-      pose = cue.pose
-      fx.think.classList.toggle('on', pose === 'think')
-      if (pose === 'pain') burst(fx.pain)
-      if (pose === 'smug' || pose === 'win') burst(fx.smug)
+    if (next !== move) {
+      move = next
+      magic.play(move)
+      fx.think.classList.toggle('on', move === 'think')
+      if (move === 'pain') burst(fx.pain)
+      if (move === 'smug' || move === 'win') burst(fx.smug)
     }
-    rig.update((t - last) / 1000)
+    const dt = Math.min((t - last) / 1000, 0.1)
+    rig.update(dt)
     rig.draw()
+    magic.update(dt)
+    magic.draw(rig)
     last = drawn = t
   }
   frame()
 }
 
-function rehearse(kind) {
+/** what：think，或者 'pain 6' 这样的“反应 点数” */
+function rehearse(what) {
+  const [kind, points = 6] = what.split(' ')
   const d = new Director()
   const t = now()
   const game = { phase: 'live', turn: 1, me: 1, active: kind === 'think' ? 1 : 2, winner: null }
   d.state(game, t)
-  if (kind === 'pain') d.signal({ kind: 'hit', owner: 1, by: 2, hero: true, amount: 6, left: 16 }, t)
-  if (kind === 'smug') d.signal({ kind: 'hit', owner: 2, by: 1, hero: true, amount: 6, left: 16 }, t)
-  rehearsal = { director: d, until: t + 5500 }
+  if (kind === 'pain') d.signal({ kind: 'hit', owner: 1, by: 2, hero: true, amount: Number(points), left: 16 }, t)
+  if (kind === 'smug') d.signal({ kind: 'hit', owner: 2, by: 1, hero: true, amount: Number(points), left: 16 }, t)
+  rehearsal = { director: d, until: t + 6000 }
 }
 
 // ---- 菜单 ----
@@ -85,9 +101,10 @@ function toggleMenu(open) {
   if (open) $('hint').hidden = true
   $('status').textContent = status()
   $('status').title = [report?.error, report?.path].filter(Boolean).join('\n')
+  for (const x of document.querySelectorAll('#menu [data-who]')) x.hidden = x.dataset.who !== who()
   for (const b of document.querySelectorAll('#menu button')) {
     const key = b.parentElement.dataset.key
-    b.classList.toggle('on', b.value === { scale: String(saved.scale || 1), seat: String(seat || ''), logs: saved.logs ? 'pick' : '' }[key])
+    b.classList.toggle('on', b.value === { who: who(), scale: String(saved.scale || 1), seat: String(seat || ''), logs: saved.logs ? 'pick' : '' }[key])
   }
   hotspots()
 }
@@ -95,7 +112,8 @@ let seat = null               // 只对当前这一局有效
 $('menu').onclick = async ({ target }) => {
   const key = target.parentElement?.dataset.key
   if (target.tagName !== 'BUTTON' || !key) return
-  if (key === 'scale') {
+  if (key === 'who') changeTo(target.value)
+  else if (key === 'scale') {
     saved.scale = Number(target.value)
     save()
     await remember()
@@ -181,8 +199,19 @@ async function poll() {
   }
 }
 
-const rig = await Rig.load($('stage'), 'didi/')
-perform(rig)
+const rig = new Rig($('stage'))
+async function changeTo(name) {
+  if (name === who()) return
+  try {
+    await rig.load(name + '/')
+    saved.who = name
+    save()
+  } catch (error) {
+    say(`换不了角色：${error}`)
+  }
+}
+await rig.load(who() + '/')
+perform(rig, new Fx($('behind'), $('before')))
 await hotspots()
 if (saved.logs) await invoke('use_logs', { path: saved.logs })
 await place()

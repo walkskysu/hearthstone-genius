@@ -9,7 +9,7 @@
     "withGlobalTauri": true,
     "windows": [
       {
-        "title": "迪迪 · 炉石陪玩伴侣",
+        "title": "炉石陪玩伴侣",
         "width": 300,
         "height": 340,
         "decorations": false,

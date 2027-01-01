@@ -1,7 +1,7 @@
 // node --test tests/
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { Director, appraise } from '../ui/director.js'
+import { Director, appraise, tierOf } from '../ui/director.js'
 
 const ME = 2, FOE = 1
 const live = (active, turn = 3) => ({ phase: 'live', turn, me: ME, active, winner: null })
@@ -16,7 +16,8 @@ function play(events, end, d = new Director()) {
       x.phase ? d.state(x, now) : d.signal(x, now)
     }
     const cue = d.tick(now)
-    if (line.at(-1)?.pose !== cue.pose) line.push({ at: now, pose: cue.pose, level: cue.level })
+    if (line.at(-1)?.pose !== cue.pose) line.push({ at: now, pose: cue.pose, level: cue.level, tiers: [] })
+    if (line.at(-1).tiers.at(-1) !== cue.tier) line.at(-1).tiers.push(cue.tier)
     line.at(-1).peak = Math.max(line.at(-1).peak ?? 0, cue.level)
     if (cue.accent && cue.accent.id !== accents.at(-1)?.id) accents.push({ ...cue.accent })
   }
@@ -68,8 +69,8 @@ test('伤得越重演得越重、越久；残血更疼', () => {
   assert.ok(dying.level > light.level)
 })
 
-test('随从擦伤只抖一下，不换表情', () => {
-  const { poses, accents } = play([[0, live(FOE)], [100, hit(ME, 1, FOE, { hero: false, left: 4 })]], 4000)
+test('主动进攻时随从吃点反击，只抖一下，不换表情', () => {
+  const { poses, accents } = play([[0, live(FOE)], [100, hit(ME, 7, ME, { hero: false, left: 4 })]], 4000)
   assert.deepEqual(poses, ['idle'])
   assert.deepEqual(accents.map(a => a.name), ['flinch'])
 })
@@ -130,4 +131,41 @@ test('一直挨打后，平时也闷闷不乐', () => {
 test('认不出我方或对局未开始时不反应', () => {
   assert.deepEqual(play([[0, { ...live(FOE), me: null }], [100, hit(1, 9, 2)]], 3000).poses, ['idle'])
   assert.deepEqual(play([[100, hit(ME, 9, FOE)]], 3000).poses, ['idle'])
+})
+
+test('点数分三档：1–3、4–7、8 以上', () => {
+  assert.deepEqual([0, 1, 3, 4, 7, 8, 30].map(n => tierOf(n)), [0, 1, 1, 2, 2, 3, 3])
+  for (const [n, tier] of [[1, 1], [3, 1], [4, 2], [7, 2], [8, 3], [20, 3]]) {
+    for (const hero of [true, false]) {
+      const more = { hero, left: 5 }
+      const [smug, pain] = [hit(FOE, n, ME, more), hit(ME, n, FOE, more)].map(h => play([[0, live(FOE)], [100, h]], 1000).line.at(-1))
+      assert.deepEqual([smug.pose, smug.tiers], ['smug', [tier]], `打对手 ${n} 点`)
+      assert.deepEqual([pain.pose, pain.tiers], ['pain', [tier]], `被打 ${n} 点`)
+    }
+  }
+})
+
+test('同一拍的伤害加起来算档：破甲加掉血、群伤', () => {
+  const armor = [[100, hit(ME, 3, FOE)], [150, hit(ME, 5, FOE)]]
+  assert.deepEqual(play([[0, live(FOE)], ...armor], 1000).line.at(-1).tiers, [3])
+  const sweep = [0, 60, 120].map(dt => [100 + dt, hit(FOE, 2, ME, { hero: false, left: 1 })])
+  assert.deepEqual(play([[0, live(FOE)], ...sweep], 1000).line.at(-1).tiers, [2])
+})
+
+test('接着打得更重就升档，更轻不降档', () => {
+  const up = play([[0, live(FOE)], [0, hit(FOE, 2, ME)], [900, hit(FOE, 9, ME)]], 9000)
+  assert.deepEqual(up.poses, ['idle', 'smug', 'idle'])
+  assert.deepEqual(up.line[1].tiers, [1, 3])
+  assert.deepEqual(play([[0, live(FOE)], [0, hit(FOE, 9, ME)], [900, hit(FOE, 2, ME)]], 9000).line[1].tiers, [3])
+})
+
+test('不是对手打的伤不进档，还是普通的疼', () => {
+  const { pose, tiers } = play([[0, live(ME)], [100, hit(ME, 8, ME)]], 1000).line.at(-1)
+  assert.deepEqual([pose, tiers], ['pain', [0]])
+})
+
+test('打惯了也照样按档出招', () => {
+  const jabs = Array.from({ length: 6 }, (_, i) => [i * 4500, hit(FOE, 1, ME, { hero: false, left: 2 })])
+  const shown = play([[0, live(FOE)], ...jabs], 28000).line.filter(x => x.pose === 'smug')
+  assert.equal(shown.length, 6)
 })
