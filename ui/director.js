@@ -17,9 +17,11 @@ export const TUNING = {
   tiers: [1, 4, 8],
   tierLevel: [0.2, 0.5, 0.8],   // 每一档至少演这么重；第三档等于 shock，可以打断别的
   // 排戏
-  hold: { pain: [1300, 1500], smug: [1500, 1500] },   // 停留 = a + b × 强度
+  hold: { pain: [1300, 1500], smug: [1500, 1500], draw: [3800, 0] },   // 停留 = a + b × 强度
   tierHold: [500, 700, 1100],   // 分档的招式有前后动作，多留一会儿
   minShow: 700,        // 表情至少让人看清这么久才能被换掉
+  drawShow: 2000,      // 掏锦囊要先伸手再拿出来，有返场在等也得演到这里
+  drawLevel: 0.6,      // 抽到传说有多高兴；比 shock 低，重击仍可以打断
   shock: 0.8,          // 这么重的事件可以立刻打断，也不受习惯化影响
   encoreLife: 3000,    // 排队的反应过时就不演了
   settle: 450,         // 反应结束到继续思考之间喘口气
@@ -27,9 +29,13 @@ export const TUNING = {
   // 平时
   thinkAfterTurn: 900, // 轮到我方，多久没出牌就开始想
   thinkAfterPlay: 2200, // 刚出过牌，安静多久又开始想
+  watchAfterTurn: 1500, // 轮到对手，多久开始琢磨
+  ideas: 3,            // 思考有几种演法，每次随机挑一种，不和上一种重复
+  rethink: 11000,      // 一直在想的话，多久换一种
   finale: 9000,        // 胜负表情的时长
 }
 
+const GLUM = -0.45       // 心情低于这里就闷闷不乐
 const clamp = (x, lo = 0, hi = 1) => Math.min(hi, Math.max(lo, x))
 const either = (a, b) => 1 - (1 - a) * (1 - b)
 
@@ -57,8 +63,9 @@ export function appraise(hit, me) {
 export const tierOf = (points, tiers = TUNING.tiers) => tiers.filter(min => points >= min).length
 
 export class Director {
-  constructor(tuning = TUNING) {
+  constructor(tuning = TUNING, random = Math.random) {
     this.t = tuning
+    this.random = random
     this.game = { phase: 'waiting', turn: 0, me: null, active: null, winner: null }
     this.accentId = 0
     this.accent = null
@@ -71,6 +78,7 @@ export class Director {
     this.act = null       // 正在演的反应 { pose, tier, level, start, until }
     this.encore = null    // 排队的反应 { pose, tier, level, queued }
     this.habit = { pain: 0, smug: 0 }
+    this.idea = null      // 正在用的思考演法 { variant, start, seen }
     this.mood = 0         // −1 沮丧 … 1 得意，慢慢回到 0
     this.clock = now
     this.turnStart = now
@@ -86,6 +94,7 @@ export class Director {
     if (next.phase === 'live' && (old.phase !== 'live' || next.turn < old.turn)) this.reset(now)
     const mine = next.phase === 'live' && next.me && next.active === next.me
     const was = old.phase === 'live' && old.me && old.active === old.me
+    if (next.active !== old.active) this.turnStart = now
     if (mine && (!was || next.turn !== old.turn)) {
       this.turnStart = now
       this.lastPlay = -Infinity
@@ -99,10 +108,14 @@ export class Director {
     }
   }
 
-  /** 日志信号：play / attack / hit */
+  /** 日志信号：play / attack / hit / legendary */
   signal(s, now) {
     const { phase, me } = this.game
     if (phase !== 'live' || !me) return
+    if (s.kind === 'legendary') {
+      if (s.by === me) this.perform('draw', 0, this.t.drawLevel, now)
+      return
+    }
     if (s.kind !== 'hit') {
       if (s.by === me) this.lastPlay = now
       return
@@ -168,6 +181,7 @@ export class Director {
     const [a, b] = t.hold[pose]
     const until = now + a + b * level + (t.tierHold[tier - 1] ?? 0)
     this.act = { pose, tier, level, start: again ? cur.start : now, until: again ? Math.max(cur.until, until) : until }
+    if (pose === 'draw') return   // 不会习惯；动作里自带起伏，不用再加
     this.habit[pose] = clamp(this.habit[pose] + 0.5)
     const recent = this.accent && now - this.accent.at < 350
     if (pose === 'pain' ? !flinched : !(again && recent)) this.cueAccent(pose === 'pain' ? 'flinch' : 'pop', level, now)
@@ -182,12 +196,28 @@ export class Director {
     if (phase === 'live' && me && active === me) {
       const played = this.lastPlay >= this.turnStart
       const from = Math.max(played ? this.lastPlay + t.thinkAfterPlay : this.turnStart + t.thinkAfterTurn, this.freeSince + t.settle)
-      if (now >= from) return { pose: 'think', level: 0.6 + 0.4 * clamp((now - from) / 15000) }
+      if (now >= from) return this.think(from, now)
+    } else if (phase === 'live' && me && active && this.mood >= GLUM) {
+      // 对手的回合也琢磨；心情不好就顾不上了
+      const from = Math.max(this.turnStart + t.watchAfterTurn, this.freeSince + t.settle)
+      if (now >= from) return { ...this.think(from, now), watching: true }
     }
     return { pose: 'idle', level: 1 }
   }
 
-  /** 每帧调用。返回 { pose, tier, level, glum, accent: { id, name, level } | null } */
+  /** 思考：每次重新开始想，或想得太久，就随机换一种演法 */
+  think(from, now) {
+    const old = this.idea
+    if (!old || now - old.seen > 250 || now - old.start >= this.t.rethink) {
+      const choices = Array.from({ length: this.t.ideas }, (_, i) => i + 1).filter(v => v !== old?.variant)
+      this.idea = { variant: choices[Math.floor(this.random() * choices.length)], start: now }
+    }
+    this.idea.seen = now
+    return { pose: 'think', variant: this.idea.variant, level: 0.6 + 0.4 * clamp((now - from) / 15000) }
+  }
+
+  /** 每帧调用。返回 { pose, tier, variant, watching, level, glum, accent: { id, name, level } | null }
+   *  variant 是第几种思考，watching 表示在对手的回合里想 */
   tick(now) {
     const t = this.t
     const dt = Math.max(0, now - this.clock)
@@ -201,7 +231,7 @@ export class Director {
       this.decide(b, now)
     }
     if (this.encore && now - this.encore.queued > t.encoreLife) this.encore = null
-    if (this.act && this.encore && now - this.act.start >= t.minShow * 1.6) {
+    if (this.act && this.encore && now - this.act.start >= (this.act.pose === 'draw' ? t.drawShow : t.minShow * 1.6)) {
       // 有返场在等，前一个就不用演满
       this.act.until = Math.min(this.act.until, now)
     }
@@ -216,7 +246,7 @@ export class Director {
     }
     // 这一拍还没看清楚时先别换表情，免得中间闪一下平常脸
     if (this.act || !this.beat || this.game.phase !== 'live') this.showing = this.act ?? this.baseline(now)
-    const { pose, tier = 0, level } = this.showing
-    return { pose, tier, level, glum: pose === 'idle' && this.mood < -0.45, accent: this.accent }
+    const { pose, tier = 0, variant = 1, watching = false, level } = this.showing
+    return { pose, tier, variant, watching, level, glum: pose === 'idle' && this.mood < GLUM, accent: this.accent }
   }
 }

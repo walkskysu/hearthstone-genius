@@ -1,4 +1,4 @@
-// 特效：诸葛亮六个分档招式的风、雷、火、金星和血花，画在角色前后两张画布上。
+// 特效：诸葛亮六个分档招式的风、雷、火、金星和血花，还有锦囊的金光，画在角色前后两张画布上。
 //
 // 坐标就是原画的像素（1024 画布，y 向下，两脚之间是 512, 955），跟着骨骼走的点由 rig.at() 换算。
 // 节拍和 kongming.rigby 里的动作对齐（见各 const），改一边要改另一边。
@@ -129,7 +129,7 @@ function bolt(c, n, age) {
   for (let k = 0; k <= 9; k++) {
     const u = k / 9
     if (u > grow) break
-    points.push([mix(from, to, u) + (k % 9 ? (rnd(n, 10 + k) - 0.5) * 95 : 0), mix(-20, FLOOR - 15, u)])
+    points.push([mix(from, to, u) + (k % 9 ? (rnd(n, 10 + k) - 0.5) * 95 : 0), mix(20, FLOOR - 15, u)])
   }
   const forks = [3, 5].filter(k => points[k]).map(k => {
     const [x, y] = points[k]
@@ -146,6 +146,41 @@ function bolt(c, n, age) {
   c.restore()
   return to
 }
+// 乌云：大大小小的云团 [x, y, 半径]，有高有低，整朵都在画面里（可见范围约 x 38–986、y −96 起），顶上不会被切平
+const PUFFS = [
+  [82, 58, 24], [122, 36, 38], [190, 6, 50], [258, 30, 50], [336, -8, 68], [418, 28, 50], [482, 46, 40], [546, 18, 48],
+  [612, 40, 42], [690, 4, 60], [764, 26, 48], [826, 12, 40], [884, 44, 34], [926, 58, 22], [170, 54, 34], [300, 60, 36], [724, 60, 34],
+]
+function cloud(c, t, lit) {
+  const grow = out(t * 4.5)                     // 从中间翻涌着长出来
+  const blob = (dx, dy, more) => {
+    const path = new Path2D()
+    PUFFS.forEach(([x, y, r], i) => {
+      const q = r * grow * (1 + 0.05 * Math.sin(t * 3.3 + i * 2.9)) + more
+      const px = mix(512, x, 0.45 + 0.55 * grow) + 5 * Math.sin(t * 2.1 + i * 2.3) + dx
+      const py = y + 4 * Math.sin(t * 2.7 + i * 1.7) + dy
+      if (q <= 0) return
+      path.moveTo(px + q, py)
+      path.arc(px, py, q, 0, TAU)
+    })
+    return path
+  }
+  // 整朵往上错开几层，越往上越亮，底下自然留出一圈圈暗边
+  const [line, dark, ...bright] = lit
+    ? ['#3a2f8f', '#8f93d8', '#b9b8f2', '#dcd9ff', '#f7f4ff'] : ['#1f2747', '#3f4a78', '#55619a', '#6d79b0', '#8b97c8']
+  c.save()
+  c.fillStyle = line
+  c.fill(blob(0, 0, 6))
+  const body = blob(0, 0, 0)
+  c.fillStyle = dark
+  c.fill(body)
+  c.clip(body)
+  bright.forEach((color, i) => {
+    c.fillStyle = color
+    c.fill(blob(-4 - 5 * i, [-16, -42, -74][i], [0, -3, -8][i]))
+  })
+  c.restore()
+}
 const thunder = {
   back(c, t) {
     const n = Math.floor((t - 0.18) / STRIKE)
@@ -157,27 +192,8 @@ const thunder = {
       c.fillStyle = light
       c.fillRect(0, -100, 1024, 1090)
     }
-    const drop = mix(-190, 0, out(t * 4))
-    const cloud = grow => {
-      c.beginPath()
-      for (let i = 0; i < 11; i++) {
-        const x = 60 + i * 90 + 9 * Math.sin(t * 2.4 + i * 2)
-        const r = 62 + 26 * rnd(i, 3) + grow
-        c.moveTo(x + r, -60 + drop)
-        c.arc(x, -60 + drop + 14 * rnd(i, 4), r, 0, TAU)
-      }
-      c.fill()
-    }
     if (n >= 0) bolt(c, n, age)
-    c.fillStyle = '#1f2747'
-    cloud(6)
-    c.fillStyle = age < 0.12 && n >= 0 ? '#8f93d8' : '#4d5887'
-    cloud(0)
-    c.save()
-    c.translate(0, -34)
-    c.fillStyle = age < 0.12 && n >= 0 ? '#d9d6ff' : '#7280b4'
-    cloud(-14)
-    c.restore()
+    cloud(c, t, n >= 0 && age < 0.12)
   },
   front(c, t, { finger }) {
     const n = Math.floor((t - 0.18) / STRIKE)
@@ -402,7 +418,55 @@ const blood = {
   },
 }
 
-const ACTS = { smug1: wind, smug2: thunder, smug3: fleet, pain1: shield, pain2: dizzy, pain3: blood }
+// ---- 抽到传说：锦囊一亮出来就放金光 ----
+const REVEAL = 0.5
+const treasure = {
+  back(c, t, { pouch: [x, y] }) {
+    const age = t - REVEAL
+    if (age < 0) return
+    const size = out(age * 3) * (1 + 0.05 * Math.sin(t * 5))
+    at(c, x, y, t * 0.5, size, q => {
+      const ray = q.createRadialGradient(0, 0, 50, 0, 0, 205)
+      ray.addColorStop(0, 'rgba(255,214,92,.95)')
+      ray.addColorStop(1, 'rgba(255,160,40,0)')
+      q.fillStyle = ray
+      q.beginPath()
+      for (let i = 0; i < 12; i++) {
+        const a = i * TAU / 12, long = i % 2 ? 165 : 205, wide = i % 2 ? 0.08 : 0.13
+        q.moveTo(0, 0)
+        q.lineTo(Math.cos(a - wide) * long, Math.sin(a - wide) * long)
+        q.lineTo(Math.cos(a + wide) * long, Math.sin(a + wide) * long)
+      }
+      q.fill()
+      const glow = q.createRadialGradient(0, 0, 30, 0, 0, 135)
+      glow.addColorStop(0, 'rgba(255,244,190,.9)')
+      glow.addColorStop(1, 'rgba(255,190,70,0)')
+      q.fillStyle = glow
+      q.fillRect(-135, -135, 270, 270)
+    })
+  },
+  front(c, t, { pouch: [x, y] }) {
+    const age = t - REVEAL
+    if (age < 0) return
+    if (age < 0.7) for (let i = 0; i < 12; i++) {   // 亮出来的一下，金星四射
+      const a = i * TAU / 12 + rnd(i, 1) * 0.4
+      const far = 70 + (110 + 60 * rnd(i, 2)) * out(age * 1.8)
+      star(c, x + Math.cos(a) * far, y + Math.sin(a) * far + 90 * age * age, 19 * (1 - age / 0.7) + 2, a + age * 4, i % 3 ? 4 : 5, i % 3 ? 0.34 : 0.48)
+      paint(c, i % 2 ? '#ffe25a' : '#fff6c4', '#c06a10', 4)
+    }
+    for (let i = 0; i < 6; i++) {               // 之后慢慢闪
+      const life = age * 0.9 + rnd(i, 3)
+      const u = life % 1, n = Math.floor(life)
+      const a = TAU * rnd(i, 4 + n), far = 75 + 60 * rnd(i, 30 + n)
+      const size = 20 * Math.sin(Math.PI * u)
+      if (size < 2 || life < 1 && age < 0.25) continue
+      star(c, x + Math.cos(a) * far, y + Math.sin(a) * far - 20 * u, size, 0, 4, 0.26)
+      paint(c, '#fffbe0', '#e09a1c', 3)
+    }
+  },
+}
+
+const ACTS = { draw: treasure, smug1: wind, smug2: thunder, smug3: fleet, pain1: shield, pain2: dizzy, pain3: blood }
 
 export class Fx {
   constructor(back, front) {
@@ -435,7 +499,7 @@ export class Fx {
     const [cx, bottom, tall] = rig.data.frame
     const on = this.busy && {
       head: rig.at('head', 512, 215), mouth: rig.at('head', 516, 474),
-      finger: rig.at('arm_l', 272, 112), fan: rig.at('arm_l', 440, 440),
+      finger: rig.at('arm_l', 272, 112), fan: rig.at('arm_l', 440, 440), pouch: rig.at('pouch', 747, 605),
     }
     for (const [layer, c] of Object.entries(this.layers)) {
       const { canvas } = c

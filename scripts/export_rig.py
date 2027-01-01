@@ -6,7 +6,8 @@
 
 第三个参数是画面的可见高度（工程单位），个子高、会顶到窗口上沿时调大。
 
-约定：循环动作里可见的槽位就是那个表情要显示的部件；hair_*、strand_* 骨骼会加惯性。
+约定：循环动作里可见的槽位就是那个表情要显示的部件，中途可以用附件关键帧换；名叫 loop 的事件标出开场演完的
+时刻，循环时从那里重来；hair_*、strand_* 骨骼会加惯性。
 """
 import io, json, os, sys, zipfile
 from PIL import Image
@@ -96,10 +97,14 @@ def main(source, out, height=1040):
                     rest = 1 if c > 2 else 0
                     v = [rest if r is None else round(r[j], 4) for r in rows]
                     if any(q != rest for q in v): tracks.append(dict(bone=b['bone'], ch=c, v=v))
-        shown = {i: s.get('attachment') for i, s in enumerate(p['slots'])}
-        for s in a.get('slots', []):
-            if s.get('attachment'): shown[s['slot']] = s['attachment'][0]['value']
-        anims[a['name']] = dict(frames=frames, tracks=tracks, blink=a['name'] in BLINK, show=[p['slots'][i]['name'] for i, v in shown.items() if v])
+        keys = {s['slot']: s['attachment'] for s in a.get('slots', []) if s.get('attachment')}
+        def shown(t):
+            at = lambda i, s: next((k['value'] for k in reversed(keys.get(i, [])) if k['time'] <= t), s.get('attachment'))
+            return [s['name'] for i, s in enumerate(p['slots']) if at(i, s)]
+        cuts = [[t, shown(t)] for t in sorted({k['time'] for ks in keys.values() for k in ks if k['time'] > 0})]
+        intro = next((e['time'] for e in a.get('events', []) if e['name'] == 'loop'), 0)
+        anims[a['name']] = dict(frames=frames, tracks=tracks, blink=a['name'] in BLINK, show=shown(0),
+                                **({'cuts': cuts} if cuts else {}), **({'from': intro} if intro else {}))
 
     os.makedirs(out, exist_ok=True)
     image = os.path.basename(os.path.normpath(out)) + '.webp'

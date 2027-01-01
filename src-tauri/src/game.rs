@@ -39,6 +39,7 @@ struct Entity {
     health: Option<i32>,
     damage: i32,
     armor: i32,
+    legendary: bool,
 }
 
 impl Entity {
@@ -73,6 +74,8 @@ pub enum Event {
         left: Option<i32>,
         by: Option<Seat>,
     },
+    /// A legendary card was drawn from the deck during its owner's turn.
+    Legendary { by: Seat },
 }
 #[derive(Serialize, Clone, Debug)]
 pub struct Signal {
@@ -96,9 +99,13 @@ pub struct Game {
     pub serial: u64,
     pub ended: bool,
     turn: u32,
+    /// Past the mulligan. Opening hands are dealt, not drawn.
+    begun: bool,
     acting: bool,
     game_id: Id,
     current: Option<Id>,
+    /// Moved from deck to hand by the packet being read.
+    drawn: Option<Id>,
     turn_owner: Option<Seat>,
     winner: Option<Seat>,
     entities: HashMap<Id, Entity>,
@@ -266,7 +273,10 @@ impl Game {
                 "TURN" => self.turn = val.parse().unwrap_or(self.turn),
                 "STATE" if matches!(val, "COMPLETE" | "3") => self.ended = true,
                 "STEP" if val == "FINAL_GAMEOVER" => self.ended = true,
-                "STEP" => self.acting = val == "MAIN_ACTION",
+                "STEP" => {
+                    self.begun |= val.starts_with("MAIN_");
+                    self.acting = val == "MAIN_ACTION";
+                }
                 _ => {}
             }
             return;
@@ -279,15 +289,19 @@ impl Game {
         match tag {
             "CONTROLLER" => e.owner = val.parse().unwrap_or(0),
             "ZONE" => {
-                e.zone = match val {
+                let zone = match val {
                     "1" => "PLAY",
                     "2" => "DECK",
                     "3" => "HAND",
                     "4" => "GRAVEYARD",
                     _ => val,
+                };
+                if e.zone == "DECK" && zone == "HAND" {
+                    self.drawn = Some(id);
                 }
-                .to_owned()
+                e.zone = zone.to_owned();
             }
+            "RARITY" => e.legendary = matches!(val, "LEGENDARY" | "5"),
             "CARDTYPE" => {
                 e.kind = match val {
                     "3" => "HERO",
@@ -325,6 +339,18 @@ impl Game {
             }
         }
         self.infer_seat(id);
+    }
+
+    /// A card's tags follow its zone, so look at it once the packet is complete.
+    fn finish_draw(&mut self) {
+        let Some(e) = self.drawn.take().and_then(|id| self.entities.get(&id)) else {
+            return;
+        };
+        if let (true, true, Some(by)) = (self.begun, e.legendary, seated(e.owner)) {
+            if self.turn_owner == Some(by) {
+                self.signal(Event::Legendary { by });
+            }
+        }
     }
 
     fn block(&mut self, s: &str) {
@@ -391,6 +417,7 @@ impl Game {
             return;
         }
         self.current = None;
+        self.finish_draw();
         if s.starts_with("BLOCK_START") {
             return self.block(s);
         }

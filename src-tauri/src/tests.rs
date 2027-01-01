@@ -132,6 +132,49 @@ fn healing_initial_damage_and_nested_sources() {
 }
 
 #[test]
+fn legendary_draws_on_the_own_turn() {
+    let show = |game: &mut Game, id: u32, seat: u8, rarity: &str, zone: &str| {
+        let entity = format!("[entityName=UNKNOWN ENTITY [cardType=INVALID] id={id} zone=DECK zonePos=0 cardId= player={seat}]");
+        for line in [
+            format!("SHOW_ENTITY - Updating Entity={entity} CardID=X_{id}"),
+            format!("tag=CONTROLLER value={seat}"),
+            format!("tag=ZONE value={zone}"),
+            format!("tag=RARITY value={rarity}"),
+        ] {
+            packet(game, &line);
+        }
+        packet(game, "BLOCK_END");
+    };
+    // The opening hand is no surprise.
+    let mut game = until("MAIN_READY");
+    show(&mut game, 40, 2, "LEGENDARY", "HAND");
+    assert!(game.view(None, 0).signals.is_empty());
+
+    let mut game = until("火球术");
+    let seen = game.view(None, 0).signals.last().unwrap().seq;
+    // The draw for the turn comes before the player can act.
+    packet(
+        &mut game,
+        "TAG_CHANGE Entity=GameEntity tag=STEP value=MAIN_START ",
+    );
+    show(&mut game, 41, 2, "RARE", "HAND");
+    show(&mut game, 42, 1, "LEGENDARY", "HAND");
+    show(&mut game, 43, 2, "LEGENDARY", "DECK");
+    assert!(game.view(None, seen).signals.is_empty());
+    show(&mut game, 44, 2, "LEGENDARY", "HAND");
+    // A card seen earlier moves with a single tag.
+    packet(
+        &mut game,
+        "TAG_CHANGE Entity=[entityName=x id=43 zone=DECK zonePos=0 cardId=X_43 player=2] tag=ZONE value=HAND ",
+    );
+    packet(&mut game, "BLOCK_END");
+    assert_eq!(
+        events(&game.view(None, seen)),
+        [Event::Legendary { by: 2 }, Event::Legendary { by: 2 }]
+    );
+}
+
+#[test]
 fn next_game_starts_clean_and_keeps_counting() {
     let mut game = until("no such line");
     let seen = game.view(None, 0).signals.last().unwrap().seq;

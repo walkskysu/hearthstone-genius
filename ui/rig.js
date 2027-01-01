@@ -53,14 +53,25 @@ export class Rig {
   at(bone, x, y) {
     const { bones } = this.data
     let i = bones.findIndex(b => b.name === bone)
+    if (i < 0) return [x, y]          // 换了角色，没有这根骨骼
     const [a, b, c, d, e, f] = this.pos[i]
     let dx = x - 512, dy = 955 - y
     for (; i >= 0; i = bones[i].parent) { dx -= bones[i].x; dy -= bones[i].y }
     return [512 + a * dx + c * dy + e, 955 - (b * dx + d * dy + f)]
   }
 
+  /** 动作演到了第几秒；有开场（from 之前）的动作只在后半段循环 */
+  clock(name, t) {
+    const { frames, from = 0 } = this.data.anims[name]
+    const len = (frames - 1) / FPS
+    return t < len ? t : from + (t - len) % (len - from)
+  }
+
+  /** 这一刻该不该显示某个部件；cuts 是动作中途换的部件 */
   visible(pose, slot) {
-    return this.data.anims[pose].show.includes(slot.name)
+    const { show, cuts = [] } = this.data.anims[pose]
+    const t = this.clock(pose, this.loops.get(pose)?.t ?? 0)
+    return (cuts.findLast(c => t >= c[0])?.[1] ?? show).includes(slot.name)
   }
 
   setup() {
@@ -149,9 +160,8 @@ export class Rig {
       total += smooth(l.w)
     }
     for (const [name, l] of this.loops) {
-      const len = (anims[name].frames - 1) / FPS
       const amp = name === this.pose ? this.level : 1
-      this.add(name, l.t % len, smooth(l.w) / (total || 1) * amp, pose)
+      this.add(name, this.clock(name, l.t), smooth(l.w) / (total || 1) * amp, pose)
     }
     this.shots = this.shots.filter(s => (s.t += dt) < (anims[s.name].frames - 1) / FPS)
     for (const s of this.shots) this.add(s.name, s.t, s.level, pose)

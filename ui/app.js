@@ -1,5 +1,5 @@
 // 舞台：把日志交给导演，把导演的提示交给骨骼播放器。
-import { Director } from './director.js'
+import { Director, TUNING } from './director.js'
 import { Rig } from './rig.js'
 import { Fx } from './fx.js'
 
@@ -27,7 +27,7 @@ function hotspots() {
 }
 
 // ---- 表演 ----
-const fx = Object.fromEntries(['think', 'pain', 'smug'].map(k => [k, document.querySelector('#fx .' + k)]))
+const fx = Object.fromEntries(['pain', 'smug'].map(k => [k, document.querySelector('#fx .' + k)]))
 function burst(el) {
   el.classList.remove('burst')
   void el.getBoundingClientRect()
@@ -36,9 +36,15 @@ function burst(el) {
 
 /** 导演说了演什么、第几档；这个角色没有分档的招式就演普通的 */
 function moveOf(cue, rig) {
+  const { anims } = rig.data
   if (cue.pose === 'idle' && cue.glum) return 'glum'
+  if (cue.pose === 'think') {
+    if (cue.watching && !anims.think2) return 'idle'   // 只有一种思考的角色，对手回合里歇着
+    return anims['think' + cue.variant] ? 'think' + cue.variant : 'think'
+  }
+  if (!anims[cue.pose]) return 'idle'
   const tiered = cue.pose + cue.tier
-  return cue.tier && rig.data.anims[tiered] ? tiered : cue.pose
+  return cue.tier && anims[tiered] ? tiered : cue.pose
 }
 
 function perform(rig, magic) {
@@ -61,7 +67,6 @@ function perform(rig, magic) {
     if (next !== move) {
       move = next
       magic.play(move)
-      fx.think.classList.toggle('on', move === 'think')
       if (move === 'pain') burst(fx.pain)
       if (move === 'smug' || move === 'win') burst(fx.smug)
     }
@@ -75,15 +80,16 @@ function perform(rig, magic) {
   frame()
 }
 
-/** what：think，或者 'pain 6' 这样的“反应 点数” */
+/** what：draw、'think 2' 这样的“思考 第几种”，或者 'pain 6' 这样的“反应 点数” */
 function rehearse(what) {
   const [kind, points = 6] = what.split(' ')
-  const d = new Director()
+  const d = new Director(undefined, () => (points - 1) / TUNING.ideas)
   const t = now()
   const game = { phase: 'live', turn: 1, me: 1, active: kind === 'think' ? 1 : 2, winner: null }
   d.state(game, t)
   if (kind === 'pain') d.signal({ kind: 'hit', owner: 1, by: 2, hero: true, amount: Number(points), left: 16 }, t)
   if (kind === 'smug') d.signal({ kind: 'hit', owner: 2, by: 1, hero: true, amount: Number(points), left: 16 }, t)
+  if (kind === 'draw') d.signal({ kind: 'legendary', by: 1 }, t)
   rehearsal = { director: d, until: t + 6000 }
 }
 

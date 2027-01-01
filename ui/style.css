@@ -7,17 +7,9 @@ canvas { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events
 
 /* 漫画符号：跟着表情出现 */
 #fx > * { position: absolute; opacity: 0; pointer-events: none; }
-#fx .think { left: 73%; top: 4%; width: 22%; height: 11%; display: flex; gap: 9%; align-items: center; justify-content: center;
-  background: #fff; border: 2px solid #35508f; border-radius: 50%; transition: opacity .25s; }
-#fx .think::after { content: ''; position: absolute; left: 2%; bottom: -32%; width: 15%; aspect-ratio: 1; background: #fff; border: 2px solid #35508f; border-radius: 50%; }
-#fx .think i { width: 13%; aspect-ratio: 1; border-radius: 50%; background: #35508f; animation: dot 1.5s infinite; }
-#fx .think i:nth-child(2) { animation-delay: .2s; }
-#fx .think i:nth-child(3) { animation-delay: .4s; }
-#fx .think.on { opacity: 1; }
 #fx .pain { left: 4%; top: 5%; width: 21%; fill: #ffd84a; stroke: #d8402f; stroke-width: 5; stroke-linejoin: round; }
 #fx .smug { left: 76%; top: 8%; width: 19%; fill: #ffe27a; stroke: #c98a16; stroke-width: 3; stroke-linejoin: round; }
 #fx .burst { animation: burst .75s ease-out; }
-@keyframes dot { 0%, 60%, 100% { transform: none; opacity: .45; } 25% { transform: translateY(-45%); opacity: 1; } }
 @keyframes burst { 0% { opacity: 0; transform: scale(.3) rotate(-14deg); } 22% { opacity: 1; transform: scale(1.12); } 65% { opacity: 1; transform: none; } 100% { opacity: 0; transform: scale(.92); } }
 
 #hint, #menu { position: absolute; margin: 0; background: #17212eee; border: 1px solid #485363; border-radius: 9px; }

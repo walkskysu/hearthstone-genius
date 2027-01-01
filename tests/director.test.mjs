@@ -1,14 +1,17 @@
 // node --test tests/
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { Director, appraise, tierOf } from '../ui/director.js'
+import { Director, TUNING, appraise, tierOf } from '../ui/director.js'
 
 const ME = 2, FOE = 1
 const live = (active, turn = 3) => ({ phase: 'live', turn, me: ME, active, winner: null })
 const hit = (owner, amount, by, more = {}) => ({ kind: 'hit', owner, amount, by, hero: true, left: 25, ...more })
 
+/** 对手回合里不琢磨的导演，只看反应 */
+const quiet = () => new Director({ ...TUNING, watchAfterTurn: Infinity })
+
 /** 演一段：events = [[毫秒, 局面或信号]…]，每 20 ms 一帧，返回换表情的时间线 */
-function play(events, end, d = new Director()) {
+function play(events, end, d = quiet()) {
   const line = [], accents = [], q = [...events]
   for (let now = 0; now <= end; now += 20) {
     while (q.length && q[0][0] <= now) {
@@ -30,6 +33,52 @@ test('我方回合没出牌就思考；出牌后停一下再想；对手回合�
   assert.equal(line[1].at, 1900)
   assert.equal(line[2].at, 6000)
   assert.equal(line[3].at, 8200)
+})
+
+test('对手的回合也琢磨，对手出牌不打断；闷闷不乐时不想', () => {
+  const { line } = play([[0, live(ME, 2)], [500, live(null, 2)], [1000, live(FOE)], [4000, { kind: 'play', by: FOE }]], 8000, new Director())
+  assert.deepEqual(line.map(x => [x.pose, x.at]), [['idle', 0], ['think', 2500]])
+  const d = new Director()
+  assert.equal(play([[0, live(FOE)]], 2000, d).d.tick(2020).watching, true)
+  play([[0, live(FOE)], ...[0, 1500, 3000].map(t => [t, hit(ME, 8, FOE)])], 9000, d)
+  assert.deepEqual([d.tick(9020).pose, d.tick(9020).glum], ['idle', true])
+})
+
+test('思考随机换演法：不连着重复，想久了会换，都轮得到', () => {
+  const seen = []
+  const d = new Director()
+  d.state(live(ME), 0)
+  for (let now = 0; now < 400000; now += 50) {
+    const { pose, variant } = d.tick(now)
+    if (pose === 'think' && seen.at(-1)?.variant !== variant) seen.push({ variant, now })
+  }
+  assert.deepEqual([...new Set(seen.map(x => x.variant))].sort(), [1, 2, 3])
+  assert.ok(seen.slice(1).every((x, i) => x.now - seen[i].now === TUNING.rethink))
+  // 出过牌再想，也换一种
+  const again = play([[0, live(ME)], [3000, { kind: 'play', by: ME }]], 2900, new Director(TUNING, () => 0)).d
+  assert.equal(again.tick(2920).variant, 1)
+  again.signal({ kind: 'play', by: ME }, 3000)
+  again.tick(3000)
+  assert.equal(again.tick(5300).variant, 2)
+})
+
+test('抽到传说：掏锦囊，然后接着想；对手抽到不演', () => {
+  const draw = by => ({ kind: 'legendary', by })
+  // 回合开始的抽牌，比“可以出牌”早
+  const { line, accents } = play([[0, live(null)], [1000, draw(ME)], [1600, live(ME)]], 8000)
+  assert.deepEqual(line.map(x => x.pose), ['idle', 'draw', 'idle', 'think'])
+  assert.equal(line[2].at - line[1].at, 3800)
+  assert.deepEqual(accents, [])
+  assert.deepEqual(play([[0, live(ME)], [100, draw(FOE)]], 800).poses, ['idle'])
+})
+
+test('掏锦囊时打中对手：先把锦囊拿出来再得意；挨了重击立刻疼', () => {
+  const run = h => play([[0, live(ME)], [100, { kind: 'legendary', by: ME }], [300, h]], 5000).line
+  const line = run(hit(FOE, 5, ME))
+  assert.deepEqual(line.slice(0, 3).map(x => x.pose), ['idle', 'draw', 'smug'])
+  assert.ok(line[2].at - line[1].at >= TUNING.drawShow)
+  const hurt = run(hit(ME, 12, FOE))
+  assert.ok(hurt.find(x => x.pose === 'pain').at < 700)
 })
 
 test('对手出牌不打断我方状态，换牌阶段不思考', () => {
@@ -122,7 +171,7 @@ test('胜负盖过最后一击，下一局清空', () => {
 })
 
 test('一直挨打后，平时也闷闷不乐', () => {
-  const d = new Director()
+  const d = quiet()
   play([[0, live(FOE)], ...[0, 1500, 3000].map(t => [t, hit(ME, 8, FOE)])], 9000, d)
   assert.equal(d.tick(9020).glum, true)
   assert.equal(d.tick(120000).glum, false)
