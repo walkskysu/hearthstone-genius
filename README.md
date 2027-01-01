@@ -20,9 +20,11 @@ Windows 桌面悬浮窗，使用 Tauri 2、Rust 和原生 HTML/CSS/JS。只读�
 
 ## 快速使用
 
+从 [GitHub Releases](https://github.com/walkskysu/hearthstone-genius/releases/latest) 下载 Windows x64 版 `.exe`，无需安装。页面还提供 `log.config` 示例和 EXE 的 SHA-256 校验文件。
+
 1. 首次使用时，检查 `%LOCALAPPDATA%\Blizzard\Hearthstone\log.config`。如果文件不存在，复制仓库根目录的 [log.config](log.config) 到该位置。已有配置请只合并或更新其中的 `[Power]` 段，保留其他设置。
 2. 完全退出并重新启动炉石。建议使用窗口化模式，独占全屏时可能看不到悬浮窗。
-3. 运行 `src-tauri\target\release\hearthstone-genius.exe`。可以先最小化，检测到新对局后会自动恢复。
+3. 运行下载的 EXE（自行构建时为 `src-tauri\target\release\hearthstone-genius.exe`）。可以先最小化，检测到新对局后会自动恢复。
 4. 按住角色拖动，位置会记住。身体以外的地方，点击会直接传给游戏。
 5. 右键点角色：换角色（诸葛亮、迪迪）、调大小、试演表情、手动指定我方、选择日志文件夹、查看连接状态（悬停可看日志路径）、最小化、退出。
 
@@ -95,6 +97,17 @@ node --test tests/director.test.mjs     # 导演的测试，需要 Node.js
 $env:HEARTHSTONE_LOGS = 'C:\path\to\Power.log'
 cargo test --manifest-path src-tauri/Cargo.toml real_log -- --ignored --nocapture
 ```
+
+## 发布 Windows 版本
+
+在准备发布的提交上创建并推送 `v主版本.次版本.修订号` 格式的标签。以 `v0.1.1` 为例，在仓库根目录运行：
+
+```powershell
+git tag -a v0.1.1 -m "Hearthstone Genius v0.1.1"
+git push origin refs/tags/v0.1.1
+```
+
+新标签会触发 [Release Windows EXE](https://github.com/walkskysu/hearthstone-genius/actions/workflows/release.yml)。工作流在 Windows 上运行前端和 Rust 测试，将标签版本写入 EXE，构建并校验成功后自动发布 GitHub Release。日常推送分支不会发版。
 
 ## 数据来源
 

@@ -1,0 +1,61 @@
+name: Release Windows EXE
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    if: github.event.created && !github.event.deleted
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+
+      - name: Test UI
+        run: node --test tests/director.test.mjs
+
+      - name: Set Windows version from tag
+        run: |
+          $version = $env:GITHUB_REF_NAME.Substring(1)
+          $config = @{ version = $version } | ConvertTo-Json -Compress
+          "TAURI_CONFIG=$config" >> $env:GITHUB_ENV
+
+      - name: Test Rust
+        run: cargo test --manifest-path src-tauri/Cargo.toml --locked --release
+
+      - name: Build Windows x64 EXE
+        run: cargo build --manifest-path src-tauri/Cargo.toml --locked --release
+
+      - name: Verify EXE and calculate SHA-256
+        run: |
+          $exe = Get-Item src-tauri/target/release/hearthstone-genius.exe
+          if ("v$($exe.VersionInfo.ProductVersion)" -ne $env:GITHUB_REF_NAME) {
+            throw "Unexpected EXE version: $($exe.VersionInfo.ProductVersion)"
+          }
+          $asset = "hearthstone-genius-$env:GITHUB_REF_NAME-windows-x64.exe"
+          Copy-Item $exe.FullName $asset
+          $hash = (Get-FileHash $asset -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $asset" | Set-Content -Encoding ascii "$asset.sha256"
+          "ASSET=$asset" >> $env:GITHUB_ENV
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $guide = "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/blob/$tag/README.md#快速使用"
+          gh release create $tag $env:ASSET "$env:ASSET.sha256" log.config `
+            --repo $env:GITHUB_REPOSITORY --verify-tag --title "Hearthstone Genius $tag" `
+            --notes "Windows x64 免安装版。下载 EXE 后直接运行，首次使用请按[快速使用]($guide)配置炉石日志。" `
+            --generate-notes
