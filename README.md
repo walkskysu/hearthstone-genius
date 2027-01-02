@@ -12,7 +12,19 @@ Q 版诸葛亮站在炉石画面上，陪你打牌。不管轮到谁，他都在
 
 <img src="docs/kongming.png" width="720" alt="诸葛亮：抽到传说掏锦囊、摇扇思考、研读竹简，以及六个招式：召唤东风、天降神雷、火烧连船、羽扇挡脸、眼冒金星、吐血">
 
-右键菜单里可以换成穿恐龙睡衣的迪迪：
+右键菜单里可以换成貂蝉。动作和诸葛亮一样多，招式是她自己的：
+
+| 伤害 | 你打对手 | 对手打你 |
+|---|---|---|
+| 1–3 点 | 落花水袖舞 | 团扇挡脸 |
+| 4–7 点 | 飞吻 | 眼冒金星 |
+| 8 点以上 | 吕布骑赤兔助阵 | 泪如泉涌 |
+
+抽到传说亮出玉连环；思考时托腮、摇团扇或弹琵琶。
+
+<img src="docs/diaochan.png" width="720" alt="貂蝉：抽到传说亮玉连环、摇团扇思考、弹琵琶，以及六个招式：水袖舞、飞吻、吕布助阵、团扇挡脸、眼冒金星、泪如泉涌">
+
+也可以换成穿恐龙睡衣的迪迪：
 
 <img src="docs/companion.png" width="720" alt="迪迪的三种表情：思考、疼、得意">
 
@@ -26,7 +38,7 @@ Windows 桌面悬浮窗，使用 Tauri 2、Rust 和原生 HTML/CSS/JS。只读�
 2. 完全退出并重新启动炉石。建议使用窗口化模式，独占全屏时可能看不到悬浮窗。
 3. 运行下载的 EXE（自行构建时为 `src-tauri\target\release\hearthstone-genius.exe`）。可以先最小化，检测到新对局后会自动恢复。
 4. 按住角色拖动，位置会记住。身体以外的地方，点击会直接传给游戏。
-5. 右键点角色：换角色（诸葛亮、迪迪）、调大小、试演表情、手动指定我方、选择日志文件夹、查看连接状态（悬停可看日志路径）、最小化、退出。
+5. 右键点角色：换角色（诸葛亮、貂蝉、迪迪）、调大小、试演表情、手动指定我方、选择日志文件夹、查看连接状态（悬停可看日志路径）、最小化、退出。
 
 ### 日志在哪里
 
@@ -72,14 +84,15 @@ Power.log ─→ game.rs ─→ director.js ─→ rig.js + fx.js
 
 ## 换动作、换角色
 
-`art/kongming.rigby`（14 根骨骼）和 `art/didi.rigby`（15 根）是 [Rigby2D](https://rigby2d.com) 工程，头身比例相同。诸葛亮有 43 个部件、20 个动作，迪迪有 16 个部件、11 个动作。改好后导出，再重新构建。
+`art/` 里是 [Rigby2D](https://rigby2d.com) 工程，头身比例相同：`kongming.rigby`（14 根骨骼、43 个部件、20 个动作）、`diaochan.rigby`（17 根、40 个、20 个）、`didi.rigby`（15 根、16 个、11 个）。改好后导出，再重新构建。
 
 ```powershell
 python scripts/export_rig.py art/kongming.rigby ui/kongming 1075   # 需要 Pillow；1075 是画面高度，给高帽子留位置
+python scripts/export_rig.py art/diaochan.rigby ui/diaochan 1075
 python scripts/export_rig.py art/didi.rigby ui/didi
 ```
 
-循环动作：`idle` `glum` `think` `pain` `smug` `win` `lose`。分档动作：`smug1`–`smug3`（打对手）、`pain1`–`pain3`（被打），没有这些动作的角色会改演 `smug` 和 `pain`。诸葛亮独有：`draw`（掏锦囊）、`think2`（摇扇）、`think3`（竹简）；没有 `think2` 的角色在对手回合里歇着。动作中途可以用附件关键帧换部件；放一个名叫 `loop` 的事件，它之前就是只演一次的开场。叠加的一次性动作：`perk` `flinch` `pop` `droop`。名字要保留，导演按名字点播。风、雷、火、金光这些特效由 `ui/fx.js` 用代码画，节拍和分档动作对齐，改一边时另一边也要改。加新角色时，导出到 `ui/` 下的新文件夹，再在 `ui/index.html` 的“角色”一行和 `ui/app.js` 的 `who()` 里登记。
+循环动作：`idle` `glum` `think` `pain` `smug` `win` `lose`。分档动作：`smug1`–`smug3`（打对手）、`pain1`–`pain3`（被打），没有这些动作的角色会改演 `smug` 和 `pain`。诸葛亮和貂蝉还有 `draw`（抽到传说）、`think2`、`think3`（另外两种思考）；没有 `think2` 的角色在对手回合里歇着。动作中途可以用附件关键帧换部件；放一个名叫 `loop` 的事件，它之前就是只演一次的开场。叠加的一次性动作：`perk` `flinch` `pop` `droop`。名字要保留，导演按名字点播。特效用代码画，每个角色一个文件（`ui/fx-kongming.js`、`ui/fx-diaochan.js`），由 `ui/fx.js` 播放，节拍和动作对齐，改一边时另一边也要改。加新角色时，导出到 `ui/` 下的新文件夹，再在 `ui/index.html` 的“角色”一行和 `ui/app.js` 的 `CAST` 里登记；有特效的话，在 `ui/fx.js` 的 `CASTS` 里也登记。
 
 ## 构建和测试
 

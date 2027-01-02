@@ -12,7 +12,8 @@ const save = () => { localStorage.companion = JSON.stringify(saved) }
 // 角色本体占窗口的范围，其余地方的点击穿透给游戏
 const BODY = [[0.21, 0.04, 0.79, 0.6], [0.2, 0.6, 0.8, 0.96]]
 const now = () => performance.now()
-const who = () => saved.who === 'didi' ? 'didi' : 'kongming'
+const CAST = ['kongming', 'diaochan', 'didi']      // ui/ 下的文件夹名，第一个是默认角色
+const who = () => CAST.includes(saved.who) ? saved.who : CAST[0]
 
 const director = new Director()
 let rehearsal = null          // { director, until }：试演时临时换一位导演
@@ -66,10 +67,10 @@ function perform(rig, magic) {
     }
     if (next !== move) {
       move = next
-      magic.play(move)
       if (move === 'pain') burst(fx.pain)
       if (move === 'smug' || move === 'win') burst(fx.smug)
     }
+    magic.play(rig.cast, move)
     const dt = Math.min((t - last) / 1000, 0.1)
     rig.update(dt)
     rig.draw()
@@ -107,7 +108,7 @@ function toggleMenu(open) {
   if (open) $('hint').hidden = true
   $('status').textContent = status()
   $('status').title = [report?.error, report?.path].filter(Boolean).join('\n')
-  for (const x of document.querySelectorAll('#menu [data-who]')) x.hidden = x.dataset.who !== who()
+  for (const x of document.querySelectorAll('#menu [data-who]')) x.hidden = !x.dataset.who.split(' ').includes(who())
   for (const b of document.querySelectorAll('#menu button')) {
     const key = b.parentElement.dataset.key
     b.classList.toggle('on', b.value === { who: who(), scale: String(saved.scale || 1), seat: String(seat || ''), logs: saved.logs ? 'pick' : '' }[key])
@@ -209,14 +210,14 @@ const rig = new Rig($('stage'))
 async function changeTo(name) {
   if (name === who()) return
   try {
-    await rig.load(name + '/')
+    await rig.load(name)
     saved.who = name
     save()
   } catch (error) {
     say(`换不了角色：${error}`)
   }
 }
-await rig.load(who() + '/')
+await rig.load(who())
 perform(rig, new Fx($('behind'), $('before')))
 await hotspots()
 if (saved.logs) await invoke('use_logs', { path: saved.logs })

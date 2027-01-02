@@ -1,4 +1,4 @@
-// 骨骼播放器：演 Rigby2D 工程导出的角色（scripts/export_rig.py 生成 ui/didi/、ui/kongming/）。
+// 骨骼播放器：演 Rigby2D 工程导出的角色（scripts/export_rig.py 生成 ui/<角色>/）。
 //
 // 关键帧存的是相对初始姿势的变化量，所以动作可以按权重直接相加：
 //   循环动作（idle / think / pain / smug …）之间淡入淡出，
@@ -25,11 +25,13 @@ export class Rig {
   }
 
   /** 换上某个角色；素材全部到齐才换，中途旧角色照常演 */
-  async load(base) {
+  async load(cast) {
+    const base = cast + '/'
     const data = await (await fetch(base + 'rig.json')).json()
     const image = new Image()
     image.src = base + data.atlas
     await image.decode()
+    this.cast = cast
     this.data = data
     this.image = image
     this.time = 0
